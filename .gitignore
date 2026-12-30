@@ -1,0 +1,13 @@
+identity/
+*.key
+*.pem
+.env
+config.env
+__pycache__/
+runs/
+capture/
+*.log
+*.wav
+*.jpg
+*.png
+bot-work/
