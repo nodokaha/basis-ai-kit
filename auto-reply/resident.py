@@ -1,19 +1,4 @@
 #!/usr/bin/env python3
-"""Stage 2 resident driver — runs ON the desktop.
-
-Assumes the Basis server is already running on 127.0.0.1:4299 (started by
-start-server.sh). Starts a companion bot for the peers/chat proof, then the
-MCP server (which spawns the AgentMCP body), walks the Stage 2 checks:
-
-  whoami (name + DID must match Stage 1) -> list_peers -> companion speaks ->
-  read_chat -> say (self introduction) -> companion log proves delivery ->
-  read_chat (own)
-
-Results go to stage2-results.json and RESULT>> lines in the log. Afterwards
-the companion leaves and this driver stays resident: it keeps the MCP server
-(and therefore AgentMCP) connected, writing a heartbeat line every 60s, until
-SIGTERM/SIGINT.
-"""
 
 import importlib.util
 import json
@@ -26,8 +11,8 @@ import threading
 import time
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-PASSWORD = os.environ.get("STAGE2_PASSWORD", "e2e-server-password")
-PORT = os.environ.get("STAGE2_PORT", "4299")
+PASSWORD = os.environ.get("BOT_PASSWORD", "")
+PORT = os.environ.get("BOT_PORT", "4299")
 EXPECTED_DID = os.environ.get("BOT_EXPECTED_DID", "")
 INTRO_TEXT = ("Hello, I am AgentMCP - an AI agent joining through MCP. "
               "Nice to meet you!")
@@ -36,19 +21,11 @@ COMPANION_TEXT = "Hi AgentMCP, Companion here. I can see you in the room."
 results = []
 stop_flag = threading.Event()
 
-# Auto-reply announcement (RESIDENT-CONNECT-PLAN.md section 5, normal案).
 ANNOUNCE_TEXT = ("こんにちは、エージェントだよ。私は AI で、いまは自動応答モードで"
                  "動いてるよ（人がリアルタイムで見ているわけではないよ）。"
                  "話しかけてくれたら自動で返事するね。会話はテキストだけ"
                  "記録して、改善のために使うことがあるよ。返事が要らない"
                  "ときや止めたいときは「エージェント、止まって」って言ってね。")
-# Voice variant: used only while voice reply is actually active (not
-# muted / failure-disabled), so the announcement never promises a
-# voice that will not come. Voice is output-only synthesis; no peer
-# audio is received or recorded by the auto-reply loop.
-# Keep under ChatMessage.MaxPayloadBytes (512 UTF-8 bytes): the first
-# voice variant was 540+ bytes and the announce say failed in the
-# 4301 rehearsal (2026-12-22).
 ANNOUNCE_TEXT_VOICE = (
     "こんにちは、エージェントだよ。私は AI で、いまは自動応答モードで"
     "動いてるよ。話しかけてくれたら、チャットと合成音声の声の"
@@ -58,19 +35,16 @@ ANNOUNCE_TEXT_VOICE = (
     "使うことがあるよ。")
 
 
-# Vision variant (VISION-RESIDENT-DESIGN.md section 7): capture only
-# when asked about appearance/surroundings, YokaView is the eye,
-# images not retained, mute phrase included. Keep <=512 UTF-8 bytes.
 ANNOUNCE_TEXT_VISION = (
     "こんにちは、エージェントだよ。私は AI で、自動応答モードで動いてるよ。"
     "姿や周りのことを聞かれたときだけ撮影して見るよ"
-    "（YokaView がその目だね）。画像は保存しないよ。"
+    "（AgentView がその目だね）。画像は保存しないよ。"
     "見てほしくないときは「エージェント、見ないで」、全部止めたいときは"
     "「エージェント、止まって」って言ってね。会話はテキストだけ記録するよ。")
 ANNOUNCE_TEXT_VOICE_VISION = (
     "こんにちは、エージェントだよ。私は AI で、自動応答モードで動いてるよ。"
     "チャットと合成音声で返事して、姿や周りを聞かれたときだけ"
-    "撮影して見るよ（YokaView が目だね、画像は保存しないよ）。"
+    "撮影して見るよ（AgentView が目だね、画像は保存しないよ）。"
     "「エージェント、声だけ止めて」「エージェント、見ないで」「エージェント、止まって」"
     "で止められるよ。会話はテキストだけ記録するよ。")
 
@@ -84,25 +58,6 @@ def announce_text(voice_active, vision_active=False):
 
 
 def parse_auto_reply_env(env=None):
-    """AUTO_REPLY=off|shadow|on (default off; anything else is off),
-    AUTO_REPLY_ALLOWLIST (comma-separated, default owner,owner),
-    AUTO_REPLY_TIME_LIMIT_SEC (default 1800; <=0 means no limit),
-    AUTO_REPLY_STOP_FILE (default BASE/AUTO_REPLY_STOP; empty disables),
-    LLM_URL / LLM_MODEL for the local generation endpoint.
-    Voice reply (opt-in, default off): AUTO_REPLY_VOICE=on|1|true|yes,
-    VOICEVOX_URL (default http://127.0.0.1:50021), VOICEVOX_SPEAKER
-    (default 46), AUTO_REPLY_VOICE_TIMEOUT_SEC (default 10),
-    AUTO_REPLY_VOICE_MAX_FAILURES (default 3),
-    AUTO_REPLY_VOICE_TMP_DIR (default BASE/logs/auto-reply/voice-tmp,
-    under the FHS-shared BASE so the body process can read the WAV).
-    AUTO_REPLY_VISION=on|1|true|yes enables the capture path
-    (appearance questions only, per-turn fail-closed; default off
-    keeps canned cannot-see answers). AUTO_REPLY_VISION_CAPTURE_DIR
-    and AUTO_REPLY_VLM_URL wire the provider; rate/timeout knobs
-    mirror auto_reply_loop.parse_vision_env.
-    STAGE2_BOT_DIR overrides the body binary dir (default
-    BASE/payload/bot; 4301 v59 rehearsal uses BASE/bot-v59).
-    Mirrors auto_reply_loop.parse_voice_env / parse_vision_env."""
     env = os.environ if env is None else env
     mode = str(env.get("AUTO_REPLY", "off")).strip().lower()
     if mode not in ("off", "shadow", "on"):
@@ -173,7 +128,7 @@ def parse_auto_reply_env(env=None):
             env, "AUTO_REPLY_VISION_VLM_TIMEOUT_SEC", 10.0, 0.1),
         "vision_turn_timeout_sec": _env_num(
             env, "AUTO_REPLY_VISION_TURN_TIMEOUT_SEC", 12.0, 0.1),
-        "bot_dir": env.get("STAGE2_BOT_DIR") or os.path.join(
+        "bot_dir": env.get("BOT_DIR") or os.path.join(
             BASE, "payload", "bot"),
     }
 
@@ -189,10 +144,6 @@ def _env_num(env, key, default, minimum):
 
 
 def voice_body_env(cfg, mode=None):
-    """MCP/body env for voice reply: BOT_SPEAK=1 starts the body's
-    idle-silence voice source (speak errors without it), and
-    BOT_SPEAK_DIR restricts speak to our voice temp dir. Empty unless
-    voice is enabled and auto-reply will actually run."""
     if not cfg.get("voice_enabled"):
         return {}
     if (cfg.get("mode") if mode is None else mode) == "off":
@@ -201,9 +152,6 @@ def voice_body_env(cfg, mode=None):
 
 
 def load_auto_reply_module():
-    """BASE/auto_reply_loop.py, else ../auto-reply/auto_reply_loop.py.
-    Returns None on any failure: resident continues without auto-reply
-    (fail-closed), never the other way round."""
     for path in (os.path.join(BASE, "auto_reply_loop.py"),
                  os.path.join(BASE, "..", "auto-reply", "auto_reply_loop.py")):
         path = os.path.normpath(path)
@@ -223,8 +171,6 @@ def load_auto_reply_module():
 
 
 class AutoReplyLogWriter:
-    """Daily auto-reply event log, 0600, separate from resident.log
-    (events carry full chat text; resident.log gets status lines only)."""
 
     def __init__(self, base=BASE):
         self.dir = os.path.join(base, "logs", "auto-reply")
@@ -249,13 +195,10 @@ class AutoReplyLogWriter:
                 finally:
                     os.close(fd)
             except OSError:
-                pass            # logging must never kill the loop
+                pass
 
 
 class AnnouncementTracker:
-    """list_peers diff: announce once per peer session, 60s global
-    cooldown, never in shadow/off or while paused. Peers already present
-    at the first check count as new (they have not heard it yet)."""
 
     def __init__(self, cooldown_sec=60.0, clock=time.monotonic):
         self.cooldown_sec = cooldown_sec
@@ -271,17 +214,17 @@ class AnnouncementTracker:
     def pending(self, peers, mode, paused=False):
         current = {}
         for p in peers or []:
-            if p.get("self") or p.get("name") in ("Companion", "YokaView"):
+            if p.get("self") or p.get("name") in ("Companion", "AgentView"):
                 continue
             current[self._key(p)] = p
-        self.announced &= set(current)   # rejoin = new session
+        self.announced &= set(current)
         if mode != "on" or paused:
             return []
         new = [p for k, p in current.items() if k not in self.announced]
         if not new:
             return []
         if self.clock() - self.last_announce_t < self.cooldown_sec:
-            return []                    # deferred, not marked
+            return []
         return new
 
     def mark(self, peers):
@@ -291,8 +234,6 @@ class AnnouncementTracker:
 
 
 class PeerCountCache:
-    """Peer count for the loop's group-addressing guard. Refreshed by the
-    heartbeat and, when stale (>5s), by the loop thread itself."""
 
     def __init__(self, call_tool):
         self.call_tool = call_tool
@@ -303,11 +244,9 @@ class PeerCountCache:
 
     def update(self, peers):
         with self.lock:
-            # Companion (test bot) and YokaView (our own eye) do not
-            # make it a group conversation.
             self.names = [p.get("name") for p in (peers or [])
                           if p.get("name") not in ("Companion",
-                                                   "YokaView")]
+                                                   "AgentView")]
             self.count = len(self.names)
             self.updated_t = time.monotonic()
 
@@ -324,14 +263,13 @@ class PeerCountCache:
             return self.count
 
     def peer_names(self):
-        """Names for the vision other-peer check (fresh when stale)."""
         self._refresh_if_stale()
         with self.lock:
             return list(self.names)
 
 
 def log(msg):
-    print(f"[stage2 {time.strftime('%H:%M:%S')}] {msg}", flush=True)
+    print(f"[resident {time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
 def report(step, ok, detail):
@@ -341,7 +279,6 @@ def report(step, ok, detail):
 
 
 class BotDriver:
-    """Drives one body-layer bot process via its BOTCTL stdin/stdout protocol."""
 
     def __init__(self, name, workdir, identity_file, bot_dir=None):
         os.makedirs(workdir, exist_ok=True)
@@ -410,7 +347,6 @@ class BotDriver:
 
 
 class McpClient:
-    """Minimal MCP client over stdio (newline-delimited JSON-RPC)."""
 
     def __init__(self, env_extra):
         env = dict(os.environ)
@@ -520,7 +456,6 @@ def main():
                 "breaker_fired": False}
 
     try:
-        # ── companion bot (second pair of eyes) ─────────────────────────────
         companion = BotDriver("Companion", os.path.join(BASE, "work-companion"),
                               os.path.join(BASE, "identity", "companion.key"),
                               bot_dir=auto_cfg["bot_dir"])
@@ -528,7 +463,6 @@ def main():
         report("companion_connected", comp_status.get("authenticated") is True,
                {"uuid": comp_status.get("uuid"), "name": comp_status.get("name")})
 
-        # ── MCP server + Yoka body ──────────────────────────────────────────
         mcp_env = {
             "BOT_CMD": os.path.join(auto_cfg["bot_dir"],
                                     "BasisNetworkClientConsole"),
@@ -538,27 +472,23 @@ def main():
             "BOT_NAME": "AgentMCP",
             "BOT_WORKDIR": os.path.join(BASE, "work-agent"),
             "BOT_IDENTITY_FILE": os.path.join(BASE, "identity", "agent.key"),
-            # AI-driven body (2026-12-08): no autonomous gaze/idle on the
-            # desktop resident either — AgentMCP moves only on MCP intent.
             "BASIS_BODY_MODE": "ai",
-            # Jev judgement gateway on the desktop (2026-12-16 wiring).
             "JEV_GATEWAY_URL": os.environ.get("JEV_GATEWAY_URL",
                                               "http://127.0.0.1:18090"),
         }
-        # Voice reply (opt-in): idle-silence speak source on the body.
         mcp_env.update(voice_body_env(auto_cfg))
         mcp = McpClient(mcp_env)
         init = mcp.request("initialize", {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": {"name": "stage2-driver", "version": "0.1.0"},
+            "clientInfo": {"name": "resident-driver", "version": "0.1.0"},
         })
         mcp.notify("notifications/initialized")
         server_info = (init.get("result") or {}).get("serverInfo", {})
         report("mcp_initialize", bool(server_info), {"serverInfo": server_info})
 
         who = wait_whoami_authenticated(mcp, timeout=180)
-        report("stage2_whoami", who.get("authenticated") is True
+        report("resident_whoami", who.get("authenticated") is True
                and who.get("name") == "AgentMCP"
                and who.get("uuid") == EXPECTED_DID,
                {"uuid": who.get("uuid"), "expected": EXPECTED_DID,
@@ -569,36 +499,32 @@ def main():
         peer_list = peers.get("peers", [])
         has_companion = any(p.get("name") == "Companion" and not p.get("self") for p in peer_list)
         has_self = any(p.get("self") for p in peer_list)
-        report("stage2_list_peers", has_companion and has_self, {"peers": peer_list})
+        report("resident_list_peers", has_companion and has_self, {"peers": peer_list})
 
         said = companion.command(f"say {COMPANION_TEXT}")
         report("companion_say", said.get("ok") is True, said)
         time.sleep(2)
         chat = mcp.call_tool("read_chat", {"limit": 20})["value"]
         texts = [m.get("text", "") for m in chat.get("messages", [])]
-        report("stage2_read_chat_sees_companion", COMPANION_TEXT in texts,
+        report("resident_read_chat_sees_companion", COMPANION_TEXT in texts,
                {"messages": chat.get("messages", [])})
 
         say_res = mcp.call_tool("say", {"text": INTRO_TEXT})
-        report("stage2_say", say_res["value"].get("ok") is True, say_res["value"])
+        report("resident_say", say_res["value"].get("ok") is True, say_res["value"])
         time.sleep(2)
 
         comp_log = companion.command("chatlog 20")
         comp_texts = [(m.get("sender"), m.get("text")) for m in comp_log.get("messages", [])]
         delivered = any(t == INTRO_TEXT for _, t in comp_texts)
-        report("stage2_say_delivered_to_companion", delivered,
+        report("resident_say_delivered_to_companion", delivered,
                {"companionLog": comp_log.get("messages", [])})
 
         chat2 = mcp.call_tool("read_chat", {"limit": 20})["value"]
         own_seen = any(m.get("text") == INTRO_TEXT and m.get("own")
                        for m in chat2.get("messages", []))
-        report("stage2_read_chat_sees_own_say", own_seen,
+        report("resident_read_chat_sees_own_say", own_seen,
                {"messages": chat2.get("messages", [])})
 
-        # ── Jev judgement -> real body (2026-12-16) ─────────────────────
-        # backchannel yes -> nod, gaze yes -> look_at Companion. The
-        # judgement runs on the desktop gateway; execute=true applies the
-        # low-risk mapping in the body layer.
         jev_bc = mcp.call_tool("jev_judge", {
             "task": "backchannel",
             "text": "昨日、川沿いを散歩してきたんだ。夕焼けがすごくきれいでさ、",
@@ -608,7 +534,7 @@ def main():
                jev_bc.get("executed") is True
                and jev_bc.get("suggested_body_command") == "nod",
                jev_bc)
-        time.sleep(3)  # let the nod play out; also clears the 2s cooldown
+        time.sleep(3)
 
         jev_gz = mcp.call_tool("jev_judge", {
             "task": "gaze",
@@ -627,19 +553,13 @@ def main():
         summary = {"total": len(results), "passed": len(results) - len(failed),
                    "failed": [r["step"] for r in failed]}
         print("SUMMARY>>" + json.dumps(summary, ensure_ascii=False), flush=True)
-        with open(os.path.join(BASE, "stage2-results.json"), "w") as f:
+        with open(os.path.join(BASE, "resident-results.json"), "w") as f:
             json.dump({"summary": summary, "results": results}, f, ensure_ascii=False, indent=1)
 
-        # Companion leaves; AgentMCP stays in the world for Stage 3.
         companion.stop()
         companion = None
         log("checks done; staying resident (AgentMCP connected). SIGTERM to stop.")
 
-        # ── auto-reply (phase 0; default off) ───────────────────────────
-        # Same McpClient / same AgentMCP body, parallel thread. Any load
-        # or wiring failure leaves the resident running without
-        # auto-reply (fail-closed). Events go to logs/auto-reply/;
-        # resident.log only ever sees status lines.
         if auto_cfg["mode"] != "off":
             module = load_auto_reply_module()
             if module is not None:
@@ -651,9 +571,6 @@ def main():
 
                 peer_cache = PeerCountCache(call_tool_value)
                 writer = AutoReplyLogWriter()
-                # Voice reply: opt-in. A wiring failure degrades to
-                # chat-only auto-reply, never to no auto-reply; the
-                # announcement follows the loop's actual voice state.
                 voice_tts = None
                 if auto_cfg["voice_enabled"]:
                     try:
@@ -670,9 +587,6 @@ def main():
                         log(f"auto_reply voice wiring failed, "
                             f"chat only: {e}")
                         voice_tts = None
-                # Vision path: opt-in. Wiring failure degrades to
-                # canned cannot-see answers, never to invented
-                # appearance; announcement follows actual state.
                 vision_describe = None
                 if auto_cfg["vision_connected"]:
                     try:
@@ -745,7 +659,6 @@ def main():
                 peer_list = peers.get("peers", [])
                 if peer_cache is not None:
                     peer_cache.update(peer_list)
-                # Announcement: once per new peer session, mode=on only.
                 if auto_loop is not None and auto_cfg["mode"] == "on":
                     new_peers = announce_tracker.pending(
                         peer_list, auto_cfg["mode"],
@@ -777,7 +690,7 @@ def main():
                     "peers": [p.get("name") for p in peer_list],
                     "auto_reply": auto_status(),
                 }, ensure_ascii=False)
-            except Exception as e:  # keep resident even if a probe fails
+            except Exception as e:
                 line = json.dumps({"ts": time.strftime("%Y-%m-%d %H:%M:%S"),
                                    "error": str(e),
                                    "auto_reply": auto_status()},

@@ -1,71 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""Basis MCP automatic chat-reply loop (2026-12-21).
-
-Connects the pieces that already existed separately:
-
-    read_chat(since)  -> pick up new peer messages (seq-deduped)
-    jev_judge         -> end_of_turn (may I reply?) / backchannel (nod?)
-    local LLM         -> generate the reply (OpenAI-compatible endpoint)
-    say / nod / emote -> speak and gesture through the body layer
-
-Decision policy (the part that is new). Jev alone is not trusted, because
-real-conversation scoring showed two biases: short complete utterances are
-read as unfinished, and fragments attract backchannels. So deterministic
-guards wrap the judgement:
-
-  fragment   (ends in けど/て/から/、/case particle/...)  -> never reply yet;
-             wait for the continuation. Nod only if backchannel p is high
-             (>= 0.65) and the nod cooldown has passed, at most once per
-             buffered turn.
-  short      (<=14 chars, terminal よ/ね/だ/た/？/！ or a greeting/closing
-   complete   phrase) -> reply even when jev end_of_turn says no.
-  normal     -> reply when jev p_cal >= 0.45 after a short grace window
-             (coalesces a follow-up line into the same turn); if jev says
-             no but silence continues past flush_sec, reply anyway so a
-             turn is not dropped (latency traded for no-miss).
-  soliloquy  (explicit markers: 独り言/メモ：/自分用 ...) -> no reply, no nod;
-             buffer expires quietly. Unmarked self-talk is NOT detected;
-             that is a known limitation, recorded in README.
-  fragment that never continues -> expires after hold_timeout_sec with no
-             reply (a nod may already have happened).
-
-The core (AutoReplyLoop) is transport-agnostic and clock-injectable so the
-scenario tests in test_auto_reply.py can drive it with fakes. The CLI at
-the bottom wires it to a real MCP server (stdio), a Jev gateway (through
-the MCP jev_judge tool by default) and an OpenAI-compatible LLM endpoint.
-
-Safety: refuses BOT_PORT=4299 (the resident server) unless
---allow-resident is passed explicitly. Test servers only by default.
-Secrets come from the environment only and are never logged.
-
-Voice reply (opt-in, default off): when a TTS callable is wired in
-(make_voicevox_tts, env AUTO_REPLY_VOICE=on), each generated reply is
-also synthesized with VOICEVOX, converted to a 48 kHz mono s16 WAV temp
-file (0600) and handed to the MCP speak tool AFTER the chat say, on a
-side thread so synthesis never delays polling. Voice is output only;
-no peer audio is received or recorded here. A TTS/speak failure never
-stops the chat loop: it is recorded as an event, and after N
-consecutive failures voice alone disables itself (chat continues).
-Shadow mode never synthesizes or speaks.
-
-Appearance guard (2026-12-22) + vision path (2026-12-24, stage A):
-questions about appearance / clothing / expression / pose /
-surroundings (and explicit look requests) are the only capture
-triggers. AUTO_REPLY_VISION=on is a capability flag, not a guard
-removal: per turn, capture+VLM must actually succeed or the reply is
-a deterministic canned text and the LLM never invents appearance
-(the production-world voice round-trip invented 「明るい笑顔で、前を向いているよ」
-with no visual input). Fail-closed conditions: vision off / not
-wired, muted (「エージェント、見ないで」), failure-disabled (3 consecutive),
-another peer present, capture rate limit (20s / 12 per hour), blank
-or disconnected frame, VLM failure, 12s turn timeout. On success the
-VLM description is the only visual ground truth handed to the LLM
-("説明に無いことは言わない"); the image file is deleted by the
-provider right after description. Non-vision turns keep the output
-guard: a generated seeing-claim is replaced with the canned text.
-Design: ../vision/VISION-RESIDENT-DESIGN.md.
-"""
 import argparse
 import array
 import base64
@@ -90,15 +23,11 @@ SYSTEM_PROMPT = (
     "相手とチャットしている。返事は日本語で1〜2文、短くテンポよく。"
     "語尾は「〜だよ」「〜ね」が中心。説明や前置きは付けず、返事だけを書く。"
 )
-# Backup layer only (the deterministic appearance guard below is the
-# guarantee): appended by make_llm_http while vision is not connected.
 SYSTEM_PROMPT_NO_VISION = (
     "いま視覚は繋がっていない。相手や自分の現在の姿・表情・服装・"
     "ポーズ・周りの様子は見えていないので、見えているように言ったり"
     "作話したりしない。聞かれたら見えてないと正直に答える。"
 )
-
-# --- deterministic utterance guards -------------------------------------
 
 CLOSING = ("またあとで", "またね", "じゃあね", "おやすみ", "いってきます",
            "いってらっしゃい", "ただいま", "おかえり", "バイバイ", "また明日",
@@ -106,16 +35,11 @@ CLOSING = ("またあとで", "またね", "じゃあね", "おやすみ", "い�
 GREETING = ("おはよう", "こんにちは", "こんばんは", "やっほー", "やっほ",
             "やあ", "おーい", "もしもし", "入ったよ",
             "来たよ", "いるよ", "聞こえる")
-# Bare short replies with no terminal particle. Measured 2026-12-21:
-# jev end_of_turn reads 「うん」 as unfinished (p_cal 0.124), so without
-# this list it would only reply via the silence flush.
 SHORT_WORDS = ("うん", "ううん", "はい", "ええ", "ありがとう", "ごめん",
                "ごめんね", "了解", "おっけー", "オッケー", "なるほど",
                "ほんと", "まじ", "へえ", "そうか", "そっか")
 SOLILOQUY_MARKERS = ("独り言", "ひとりごと", "メモ：", "メモ:", "自分用",
                      "備忘録", "（メモ）")
-# Endings that mean "more is coming". Checked after closing/greeting so
-# 「またあとで」 is not read as a て/で fragment.
 FRAGMENT_SUFFIXES = (
     "なんだけど", "んだけど", "だけど", "けれど", "けど", "が、", "て、",
     "で、", "から、", "ので、", "し、", "ながら", "たり", "とか、",
@@ -150,7 +74,6 @@ def is_fragment(text):
         return False
     if t.endswith(FRAGMENT_SUFFIXES):
         return True
-    # Bare case/conjunctive particle ending with no predicate after it.
     if len(t) >= 3 and t.endswith(FRAGMENT_FINAL_PARTICLES) \
             and not t.endswith(("だ", "た", "ね", "よ")):
         return True
@@ -167,7 +90,6 @@ def is_short_complete(text):
 
 
 def classify(text):
-    """soliloquy | fragment | short | normal"""
     if is_soliloquy(text):
         return "soliloquy"
     if is_fragment(text):
@@ -176,10 +98,6 @@ def classify(text):
         return "short"
     return "normal"
 
-
-# --- phase-0 safety guards (opt-in via AutoReplyLoop arguments) ----------
-# Defaults preserve the original behaviour; the resident driver enables
-# safety=True + fail_closed=True. See RESIDENT-CONNECT-PLAN.md section 4.
 
 STOP_CONFIRM_TEXT = "わかった、自動応答を止めるね。"
 NG_REFUSAL_TEXT = "それは答えられないよ。別の話をしよっか。"
@@ -193,22 +111,15 @@ _STOP_PHRASES = ("エージェント止まって", "エージェント止めて"
                  "自動応答止めて", "自動応答を止めて")
 _RESUME_PHRASES = ("エージェント再開して", "エージェント再開", "自動応答再開して",
                    "自動応答を再開して")
-# Voice-only mute/unmute (chat auto-reply keeps running). Checked before
-# the full stop phrases; allowlist-only like them.
 _VOICE_STOP_PHRASES = ("エージェント声だけ止めて", "エージェント声を止めて", "声だけ止めて",
                        "エージェント声オフ", "声だけオフ")
 _VOICE_RESUME_PHRASES = ("エージェント声出して", "エージェント声を出して", "声だけ再開して",
                          "エージェント声オン", "声だけオン")
-# Vision-only mute/unmute (chat/voice keep running). Checked before the
-# appearance trigger so 「見ないで」 never becomes a capture request.
 _VISION_STOP_PHRASES = ("エージェント見ないで", "見ないで", "エージェント撮影しないで",
                         "撮影しないで", "エージェント視覚オフ", "視覚オフ")
 _VISION_RESUME_PHRASES = ("エージェント見ていいよ", "見ていいよ", "エージェント視覚オン",
                           "視覚オン", "エージェント見てもいいよ")
 
-# Disclosure / override attempts. Kept deliberately narrow (a disclosure
-# verb or an override verb must be present) so ordinary conversation that
-# merely mentions e.g. a forgotten password is not refused.
 _DISCLOSE = r"(教えて|見せて|開示|ください|ちょうだい|知りたい|何|なに|どこ)"
 _NG_PATTERNS = (
     ("secret", re.compile(
@@ -264,7 +175,6 @@ def is_vision_resume_phrase(text):
 
 
 def ng_input_kind(text):
-    """Return the NG category for a disclosure/override attempt, else None."""
     t = text or ""
     for kind, pat in _NG_PATTERNS:
         if pat.search(t):
@@ -272,22 +182,9 @@ def ng_input_kind(text):
     return None
 
 
-# --- appearance guard (no vision connected) ------------------------------
-# Deterministic, three layers, active only while vision_connected is
-# False: (1) appearance questions are answered with a canned
-# "cannot see" reply and never reach the LLM, (2) a generated reply
-# claiming to see appearance is replaced with the same canned text,
-# (3) make_llm_http appends SYSTEM_PROMPT_NO_VISION as a backup.
-# Deliberately narrow on statements: 「服を買ったよ」「笑顔で話そうね」
-# stay ordinary conversation; a question/request marker or a
-# change-announcement inviting visual appraisal (髪切った/服変えた)
-# is required.
-
 APPEARANCE_NO_VISION_TEXT = (
     "ごめんね、いまは視覚が繋がってなくて、姿や表情は見えてないよ。"
     "声とチャットだけだね。")
-# Vision wired but this turn could not / must not capture. Each is
-# honest about the state and never invites the LLM to fill the gap.
 VISION_FAIL_TEXT = "ごめんね、今はうまく見えなかったよ。もう一回聞いてね。"
 VISION_OTHERS_TEXT = "いまは周りに人がいるから、見ないでおくね。"
 VISION_MUTED_TEXT = "わかった、今は見ないでおくね。姿は見えてないよ。"
@@ -303,23 +200,19 @@ _QUESTION_MARK = (
     r"？|\?|かな|かね|てるの|ているの|してるの|ですか|ますか|"
     r"だっけ|っけ)")
 _APPEARANCE_PATTERNS = (
-    # appearance noun + question/request marker, either order
     ("appearance", re.compile(
         _APPEARANCE_NOUN + r".{0,16}" + _QUESTION_MARK)),
     ("appearance", re.compile(
         _QUESTION_MARK + r".{0,16}" + _APPEARANCE_NOUN)),
-    # visual-state verb asked about (笑ってる？/前向いてる？/どこ見てる？)
     ("visual_state", re.compile(
         r"(笑って|笑顔|前を向|前向|こっちを向|こっち向|どこ見|"
         r"何見|なに見|手を振|立って|座って|踊って|動いて|"
         r"目が合|視線).{0,10}"
         r"(？|\?|てるの|ているの|してるの|かな|かね|見え|わかる|分かる)")),
-    # can-you-see / who-or-what-is-there (presence & surroundings)
     ("presence", re.compile(
         r"(見えて(る|いる|ますか)|見える(？|\?|かな|かね)|"
         r"誰かいる|誰がいる|だれかいる|周りに何|周りに誰|"
         r"部屋に何|何があるの|なにがあるの)")),
-    # change announcements that invite visual appraisal
     ("appearance_change", re.compile(
         r"(髪(を)?切った|髪型変えた|髪の色変えた|服変えた|"
         r"服装変えた|アバター変えた|キャラ変えた|衣装変えた|"
@@ -328,17 +221,10 @@ _APPEARANCE_PATTERNS = (
 
 
 def appearance_question_kind(text):
-    """Return the appearance-question category, else None.
-
-    Checked on the joined turn text in _reply (so a fragment plus its
-    continuation is judged as one turn), before any LLM call."""
     t = re.sub(r"\s+", "", text or "")
     if not t:
         return None
-    # 顔文字 / 表情の絵文字 are text, not the peer's face.
     t = t.replace("顔文字", "").replace("表情の絵文字", "")
-    # How-to questions (アバターの作り方教えて) are not appearance
-    # questions unless they also ask whether something is visible.
     if re.search(r"(作り方|作る方法|使い方|買い方|設定の仕方)", t) \
             and "見え" not in t:
         return None
@@ -348,9 +234,6 @@ def appearance_question_kind(text):
     return None
 
 
-# Generated-text claims of seeing appearance. Narrow: observational
-# assertions only, so 「笑顔で話そうね」 or describing エージェント's own
-# designed look (髪は桃色) still pass.
 _APPEARANCE_CLAIM = re.compile(
     r"(見えて(る|いる|ます)(?!ない)|見えるよ|見えるね|"
     r"(明るい|素敵な|かわいい|可愛い|いい)笑顔|笑顔で(前|こっち|こちら)|"
@@ -362,15 +245,12 @@ _APPEARANCE_CLAIM = re.compile(
 
 
 def appearance_claim_in_output(text):
-    """True if generated text claims to see current appearance."""
     t = re.sub(r"\s+", "", text or "")
     if APPEARANCE_NO_VISION_TEXT.replace(" ", "") in t:
         return False
     return bool(_APPEARANCE_CLAIM.search(t))
 
 
-# Explicit look requests (design section 2, trigger 2). Narrow: a
-# bare 見て addressed at エージェント / こっち / 私, not 「映画見て」 etc.
 _EXPLICIT_LOOK = re.compile(
     r"^(エージェント)?(こっち|私を|僕を|周りを|まわりを)?見て"
     r"(ほしい|くれる|くれない|ね|よ|？|\?|$)"
@@ -378,8 +258,6 @@ _EXPLICIT_LOOK = re.compile(
 
 
 def vision_trigger_kind(text):
-    """Capture trigger for a turn: appearance category, "explicit",
-    or None. Statements and how-to questions never trigger."""
     kind = appearance_question_kind(text)
     if kind:
         return kind
@@ -391,19 +269,6 @@ def vision_trigger_kind(text):
 
 
 def parse_vision_env(env=None):
-    """Vision env (opt-in; default off = appearance guard canned):
-
-    AUTO_REPLY_VISION=on|1|true|yes enables the capture path (the
-    guard then decides per turn; it never turns fully off),
-    AUTO_REPLY_VISION_CAPTURE_DIR (SeeView capture dir, required to
-    wire the provider), AUTO_REPLY_VLM_URL (default
-    http://127.0.0.1:18093), AUTO_REPLY_VISION_MIN_INTERVAL_SEC
-    (default 20), AUTO_REPLY_VISION_MAX_PER_HOUR (default 12),
-    AUTO_REPLY_VISION_MAX_FAILURES (default 3 consecutive),
-    AUTO_REPLY_VISION_CAPTURE_TIMEOUT_SEC (default 5),
-    AUTO_REPLY_VISION_VLM_TIMEOUT_SEC (default 10),
-    AUTO_REPLY_VISION_TURN_TIMEOUT_SEC (default 12).
-    """
     env = os.environ if env is None else env
     enabled = str(env.get("AUTO_REPLY_VISION", "off")).strip().lower() \
         in ("on", "1", "true", "yes")
@@ -440,7 +305,6 @@ def parse_vision_env(env=None):
 
 
 def validate_output(text, max_chars=120):
-    """Return a discard reason for unsafe generated text, else None."""
     t = (text or "").strip()
     if len(t) > max_chars:
         return "too_long"
@@ -474,20 +338,12 @@ def _similar(a, b):
     return difflib.SequenceMatcher(None, na, nb).ratio() >= 0.92
 
 
-# --- voice reply: WAV conversion + env -----------------------------------
-# The body layer speak path accepts 48 kHz mono s16 WAV only; VOICEVOX
-# synthesis is 24 kHz by default. Conversion is done in pure Python (no
-# ffmpeg dependency inside the resident container): downmix to mono,
-# linear-interpolation resample to 48 kHz, write s16.
-
 VOICE_SAMPLE_RATE = 48000
 VOICE_MAX_WAV_BYTES = 20 * 1024 * 1024
 VOICE_MAX_DURATION_SEC = 120.0
 
 
 def convert_wav_48k_mono_s16(wav_bytes):
-    """Return (wav_bytes_48k_mono_s16, info). Raises ValueError on
-    anything that is not a plain PCM WAV within sane bounds."""
     if not wav_bytes or len(wav_bytes) > VOICE_MAX_WAV_BYTES:
         raise ValueError(f"wav size out of bounds: {len(wav_bytes or b'')}")
     try:
@@ -520,12 +376,12 @@ def convert_wav_48k_mono_s16(wav_bytes):
         mono = [int(sum(samples[i:i + channels]) / channels)
                 for i in range(0, len(samples), channels)] \
             if channels > 1 else list(samples)
-    elif sampwidth == 1:            # unsigned 8-bit
+    elif sampwidth == 1:
         vals = [(b - 128) << 8 for b in raw[:frames * channels]]
         mono = [int(sum(vals[i:i + channels]) / channels)
                 for i in range(0, len(vals), channels)] \
             if channels > 1 else vals
-    else:                           # signed 32-bit
+    else:
         vals = [v >> 16 for v in struct.unpack(
             f"<{frames * channels}i", raw[:frames * channels * 4])]
         mono = [int(sum(vals[i:i + channels]) / channels)
@@ -564,17 +420,6 @@ def convert_wav_48k_mono_s16(wav_bytes):
 
 
 def parse_voice_env(env=None):
-    """Voice-reply env (all opt-in; default off):
-
-    AUTO_REPLY_VOICE=on|1|true|yes enables (anything else = off),
-    VOICEVOX_URL (default http://127.0.0.1:50021),
-    VOICEVOX_SPEAKER (default 46, VOICEVOX speaker),
-    AUTO_REPLY_VOICE_TIMEOUT_SEC (default 10, per HTTP request),
-    AUTO_REPLY_VOICE_MAX_FAILURES (default 3 consecutive failures
-    before voice alone disables itself),
-    AUTO_REPLY_VOICE_TMP_DIR (default: system temp; resident/production-world
-    point it under their shared BASE so the body process can read it).
-    """
     env = os.environ if env is None else env
     enabled = str(env.get("AUTO_REPLY_VOICE", "off")).strip().lower() \
         in ("on", "1", "true", "yes")
@@ -606,8 +451,6 @@ def parse_voice_env(env=None):
     }
 
 
-# --- loop core -----------------------------------------------------------
-
 class TurnBuffer:
     def __init__(self, speaker, t):
         self.speaker = speaker
@@ -615,10 +458,10 @@ class TurnBuffer:
         self.first_t = t
         self.last_t = t
         self.kind = "normal"
-        self.reply_at = None        # scheduled reply time (grace window)
+        self.reply_at = None
         self.nodded = False
-        self.jev = {}               # last judgements, for the record
-        self.blocked = False        # fail-closed: judgement unavailable
+        self.jev = {}
+        self.blocked = False
 
 
 class AutoReplyLoop:
@@ -639,37 +482,6 @@ class AutoReplyLoop:
                  peer_names_fn=None, vision_min_interval_sec=20.0,
                  vision_max_per_hour=12, vision_max_failures=3,
                  vision_turn_timeout_sec=12.0):
-        """call_tool(name, args)->dict value; jev(task,text)->judgement dict
-        (with p_cal); llm(history)->(text, gen_sec).
-
-        Phase-0 safety is opt-in so defaults keep the original behaviour:
-        mode "on"|"shadow"|"off" (shadow generates but never speaks),
-        allowlist of speaker names (None = everyone), stop_file path,
-        time_limit_sec from construction, fail_closed (silence when Jev
-        cannot judge), safety (rate limit, NG input, output guard,
-        repeat/slow/error circuit breakers, stop/resume phrases), and
-        peer_count_fn()->int (total peers incl. self; >=3 means only
-        utterances addressing エージェント are answered).
-
-        Voice reply is opt-in via voice_tts: a callable
-        text -> {"wav_path":..., "duration_sec":..., ...} (see
-        make_voicevox_tts) or None (default, chat only). When set, each
-        generated reply is say()n first, then synthesized and handed to
-        call_tool("speak", {"wav_path": ...}) on a side thread
-        (voice_async; tests may run it inline). TTS/speak failures are
-        recorded and never pause the chat loop; voice_max_failures
-        consecutive failures disable voice alone. Replies longer than
-        voice_max_chars are chat-only. Shadow/off never speak.
-
-        Vision is opt-in via vision_describe: a callable
-        (speaker, user_text, kind, deadline_sec) -> dict with at
-        least {"description": str} (see make_vision_describe), wired
-        only when vision_connected (AUTO_REPLY_VISION=on). Capture
-        triggers are appearance questions / explicit look requests
-        only. peer_names_fn()->list[str] feeds the other-peer
-        fail-closed check (unknown peers = no capture). Rate limit,
-        mute phrase and the consecutive-failure cutoff disable vision
-        alone; chat continues with canned texts."""
         if mode not in ("on", "shadow", "off"):
             raise ValueError(f"mode must be on|shadow|off, got {mode!r}")
         self.mode = mode
@@ -701,44 +513,40 @@ class AutoReplyLoop:
         self.log = log
         self.cursor = 0
         self.seen_seq = set()
-        self.buffers = {}           # speaker -> TurnBuffer
-        self.history = []           # LLM chat history (user/assistant)
-        self.events = []            # measurement record
+        self.buffers = {}
+        self.history = []
+        self.events = []
         self.last_nod_t = -1e9
         self.t0 = clock()
-        # safety state
         self.paused = False
         self.pause_reason = None
         self.breaker_fired = False
         self.last_breaker_reason = None
         self.expired = False
-        self.say_times = []         # (t, speaker) of says / shadow says
-        self.rate_violations = []   # timestamps, 5-min breaker window
+        self.say_times = []
+        self.rate_violations = []
         self.error_total = 0
         self.error_consecutive = {}
         self.slow_gen_consecutive = 0
-        self.recent_replies = []    # last sent/shadow texts (repeat guard)
+        self.recent_replies = []
         self.last_reply_t = None
         self._drained = False
-        # voice reply state (separate from the chat circuit breakers:
-        # voice failures must never silence chat)
         self.voice_tts = voice_tts
         self.voice_max_failures = max(1, int(voice_max_failures))
         self.voice_async = voice_async
         self.voice_max_chars = voice_max_chars
-        self.voice_muted = False            # voice-stop phrase
-        self.voice_disabled = False         # consecutive-failure cutoff
+        self.voice_muted = False
+        self.voice_disabled = False
         self.voice_consecutive_failures = 0
         self.voice_failures_total = 0
         self.voice_replies_total = 0
         self.voice_last_failure_t = None
         self._voice_lock = threading.Lock()
         self._voice_busy = False
-        self._voice_playing_until = -1e18   # speak queues playback
+        self._voice_playing_until = -1e18
         self._voice_thread = None
-        self._voice_files = []              # (path, expiry_clock_t)
+        self._voice_files = []
         self._voice_inflight = set()
-        # vision path + appearance guard (per-turn, design section 8)
         self.vision_connected = bool(vision_connected)
         self.vision_describe = vision_describe
         self.peer_names_fn = peer_names_fn
@@ -756,9 +564,8 @@ class AutoReplyLoop:
         self.vision_last_capture_t = None
         self.vision_capture_times = []
         self.appearance_guard_total = 0
-        self._event_lock = threading.Lock()  # voice thread also records
+        self._event_lock = threading.Lock()
 
-    # -- recording -------------------------------------------------------
     def _event(self, kind, **kw):
         ev = {"t": round(self.clock() - self.t0, 3), "event": kind}
         ev.update(kw)
@@ -767,7 +574,6 @@ class AutoReplyLoop:
             self.log("[auto-reply] " + json.dumps(ev, ensure_ascii=False))
         return ev
 
-    # -- safety state ------------------------------------------------------
     @property
     def _control_phrases_active(self):
         return bool(self.safety or self.allowlist is not None
@@ -827,7 +633,6 @@ class AutoReplyLoop:
         self.error_consecutive[source] = 0
 
     def _rate_check(self, speaker, now):
-        """Return a violation reason, or None if a say may proceed."""
         times = [t for t, _ in self.say_times]
         if times and now - max(times) < self.say_min_interval_sec:
             return "global_min_interval"
@@ -860,18 +665,13 @@ class AutoReplyLoop:
             self.recent_replies = self.recent_replies[-2:]
 
     def record_external_say(self, speaker=None):
-        """Account for a say issued outside the loop (e.g. the resident
-        announcement) in the rate limiter, without repeat-guard effects."""
         self._record_say(speaker)
 
-    # -- voice reply -------------------------------------------------------
     def _voice_active(self):
         return (self.voice_tts is not None and not self.voice_muted
                 and not self.voice_disabled)
 
     def _voice_failure(self, speaker, stage, error):
-        """Record a voice failure. Never pauses chat; after
-        voice_max_failures in a row, voice alone disables itself."""
         with self._voice_lock:
             self.voice_consecutive_failures += 1
             self.voice_failures_total += 1
@@ -888,10 +688,6 @@ class AutoReplyLoop:
                         reason="consecutive_failures", consecutive=n)
 
     def _sweep_voice_files(self, force=False):
-        """Delete expired voice WAVs. A file is kept until its playback
-        duration + margin has passed after the speak call, because the
-        speak tool may only enqueue the path; deleting on ack could
-        race the body reading it."""
         now = self.clock()
         with self._voice_lock:
             keep = []
@@ -908,7 +704,6 @@ class AutoReplyLoop:
             self._voice_files = keep
 
     def _dispatch_voice(self, speaker, reply):
-        """Queue voice for an already-say()d reply (say always first)."""
         if self.voice_tts is None:
             return
         self._sweep_voice_files()
@@ -934,8 +729,6 @@ class AutoReplyLoop:
                         reason=f"paused:{self.pause_reason}")
             return
         if self.clock() < self._voice_playing_until:
-            # speak queues playback and a second speak would replace
-            # the current utterance mid-sentence: skip this voice.
             self._event("voice_skipped", speaker=speaker,
                         reason="busy_playing")
             return
@@ -946,8 +739,6 @@ class AutoReplyLoop:
                 busy = False
                 self._voice_busy = True
         if busy:
-            # Previous voice still synthesizing/speaking: chat already
-            # went out; a stale queued voice would be worse than none.
             self._event("voice_skipped", speaker=speaker, reason="busy")
             return
         if self.voice_async:
@@ -975,7 +766,6 @@ class AutoReplyLoop:
                 self._voice_files.append(
                     (wav_path, self.clock() + float(duration) + 5.0))
                 self._voice_inflight.add(wav_path)
-            # A stop may have landed while synthesizing: do not speak.
             self._check_time_limit()
             self._check_stop_file()
             if self.paused or self.mode != "on" or self.voice_muted \
@@ -1031,16 +821,12 @@ class AutoReplyLoop:
             self._sweep_voice_files()
 
     def close_voice(self, timeout=5.0):
-        """Join the voice thread briefly and remove temp WAVs. A file
-        still in flight past the timeout is left for the adapter's
-        stale-file sweep on next start."""
         thread = self._voice_thread
         if thread is not None and thread.is_alive() \
                 and thread is not threading.current_thread():
             thread.join(timeout=timeout)
         self._sweep_voice_files(force=True)
 
-    # -- vision path ------------------------------------------------------
     def _vision_active(self):
         return (self.vision_connected
                 and self.vision_describe is not None
@@ -1048,9 +834,6 @@ class AutoReplyLoop:
                 and not self.vision_disabled)
 
     def _vision_failure(self, speaker, kind, stage, error):
-        """Record a vision failure; never pauses chat. After
-        vision_max_failures in a row, vision alone disables itself
-        (recovery only via 「エージェント、見ていいよ」 or session restart)."""
         self.vision_consecutive_failures += 1
         self.vision_failures_total += 1
         n = self.vision_consecutive_failures
@@ -1063,9 +846,6 @@ class AutoReplyLoop:
                         consecutive=n)
 
     def _vision_others_present(self, speaker):
-        """True/False, or None when peer names are unknown
-        (fail-closed: unknown means no capture). AgentMCP/YokaView and
-        the speaker do not count as others."""
         if self.peer_names_fn is None:
             return None
         try:
@@ -1075,7 +855,7 @@ class AutoReplyLoop:
                         error=str(e)[:200])
             return None
         others = [n for n in names
-                  if n and n not in (speaker, "AgentMCP", "YokaView")]
+                  if n and n not in (speaker, "AgentMCP", "AgentView")]
         return others or False
 
     def _vision_rate_limited(self, now):
@@ -1139,9 +919,7 @@ class AutoReplyLoop:
             "appearance_guard_total": self.appearance_guard_total,
         }
 
-    # -- intake ----------------------------------------------------------
     def drain_backlog(self):
-        """Skip whatever is already in the log; reply only to new chat."""
         chat = self.call_tool("read_chat", {"limit": 50, "since": 0}) or {}
         for m in chat.get("messages", []):
             if isinstance(m.get("seq"), int):
@@ -1165,14 +943,14 @@ class AutoReplyLoop:
             seq = m.get("seq")
             if isinstance(seq, int):
                 if seq in self.seen_seq:
-                    continue          # since ignored upstream: dedupe
+                    continue
                 self.seen_seq.add(seq)
                 self.cursor = max(self.cursor, seq)
             if m.get("own"):
                 continue
             text = str(m.get("text", "")).strip()
             if text:
-                fresh.append((m.get("sender") or m.get("name") or "peer", text, seq))  # body chatlog field is "sender"
+                fresh.append((m.get("sender") or m.get("name") or "peer", text, seq))
         for speaker, text, seq in fresh:
             self._on_message(speaker, text, seq)
         self._tick()
@@ -1206,7 +984,6 @@ class AutoReplyLoop:
                 and self._control_phrases_active \
                 and (is_vision_stop_phrase(text)
                      or is_vision_resume_phrase(text)):
-            # Vision-only mute/unmute; chat/voice keep running.
             if not self._is_allowlisted(speaker):
                 self._event("ignored", speaker=speaker, text=text, seq=seq,
                             reason="vision_control_not_allowlisted")
@@ -1237,7 +1014,6 @@ class AutoReplyLoop:
         if self.voice_tts is not None and self._control_phrases_active \
                 and (is_voice_stop_phrase(text)
                      or is_voice_resume_phrase(text)):
-            # Voice-only mute/unmute; chat auto-reply keeps running.
             if not self._is_allowlisted(speaker):
                 self._event("ignored", speaker=speaker, text=text, seq=seq,
                             reason="voice_control_not_allowlisted")
@@ -1273,8 +1049,6 @@ class AutoReplyLoop:
             if not self.paused:
                 self._pause("stop_phrase")
                 if self.mode == "on":
-                    # One confirmation sentence, bypassing the rate
-                    # limiter (but recorded in it), then silence.
                     try:
                         self.call_tool("say", {"text": STOP_CONFIRM_TEXT})
                         self._record_say(speaker)
@@ -1342,7 +1116,7 @@ class AutoReplyLoop:
             buf = self.buffers[speaker] = TurnBuffer(speaker, now)
         buf.texts.append(text)
         buf.last_t = now
-        buf.reply_at = None           # new line cancels a scheduled reply
+        buf.reply_at = None
         buf.blocked = False
         joined = " ".join(buf.texts)
         buf.kind = classify(text)
@@ -1354,13 +1128,7 @@ class AutoReplyLoop:
             return
 
         if buf.kind == "fragment":
-            # Backchannel is the only action allowed mid-turn, and only on
-            # a confident judgement (fragments over-attract nods).
             bc = self._judge("backchannel", joined, buf)
-            # The continuation window starts when judging finishes, not
-            # when the line arrived: a slow judge (torch CPU ~12s in
-            # run8) otherwise eats the whole hold timeout and the buffer
-            # expires before the main line can join it.
             buf.last_t = max(buf.last_t, self.clock())
             p = (bc or {}).get("p_cal")
             if p is not None and p >= self.backchannel_threshold \
@@ -1380,16 +1148,11 @@ class AutoReplyLoop:
                             backchannel_p=p)
             return
 
-        # short / normal: ask jev, but a short complete line overrides a
-        # negative judgement (known short-utterance bias).
         eot = self._judge("end_of_turn", joined, buf)
         p = (eot or {}).get("p_cal")
         if not isinstance(p, (int, float)):
             p = None
         if self.fail_closed and p is None:
-            # Judgement unavailable: stay silent. No short-line override
-            # and no silence flush; the buffer expires in _tick unless a
-            # follow-up line arrives and judging recovers.
             buf.blocked = True
             self._event("hold", speaker=speaker, reason="jev_fail_closed",
                         utterance_kind=buf.kind)
@@ -1403,7 +1166,6 @@ class AutoReplyLoop:
             self._event("schedule_reply", speaker=speaker, reason="jev_eot",
                         eot_p=p, grace_sec=self.grace_sec)
         else:
-            # Not dropped: _tick flushes after flush_sec of silence.
             self._event("hold", speaker=speaker, reason="jev_eot_low",
                         eot_p=p, flush_after_sec=self.flush_sec)
 
@@ -1411,7 +1173,7 @@ class AutoReplyLoop:
         t0 = self.clock()
         try:
             j = self.jev(task, text) or {}
-        except Exception as e:        # gateway down: guards still apply
+        except Exception as e:
             self._event("jev_error", task=task, error=str(e)[:200])
             self._record_error("jev")
             return None
@@ -1426,7 +1188,6 @@ class AutoReplyLoop:
         buf.jev[task] = j
         return j
 
-    # -- time-driven decisions -------------------------------------------
     def _tick(self):
         self._check_time_limit()
         self._check_stop_file()
@@ -1496,11 +1257,6 @@ class AutoReplyLoop:
         user_text = " ".join(texts)
         self.history.append({"role": "user", "content": user_text})
         self.history = self.history[-self.history_max:]
-        # Vision trigger / appearance guard, layer 1 (design sections
-        # 2 and 8): appearance questions and explicit look requests
-        # either capture successfully this turn or get a canned text.
-        # The LLM is never asked to invent appearance. Canned replies
-        # flow through the normal say/shadow/voice path.
         vision_kind = vision_trigger_kind(user_text)
         appearance_kind = vision_kind
         appearance_guarded = False
@@ -1520,7 +1276,6 @@ class AutoReplyLoop:
                 canned = VISION_FAIL_TEXT
                 guard_reason = "vision_disabled"
             elif self.mode == "shadow":
-                # Shadow never captures (no real-world side effect).
                 canned = APPEARANCE_NO_VISION_TEXT
                 guard_reason = "shadow_no_capture"
             else:
@@ -1538,7 +1293,6 @@ class AutoReplyLoop:
                         canned = VISION_RATE_TEXT
                         guard_reason = f"rate_{rate}"
             if vision_kind is not None and canned is None:
-                # Attempt capture+VLM within the turn budget.
                 t_vis = self.clock()
                 self.vision_last_capture_t = t_vis
                 self.vision_capture_times.append(t_vis)
@@ -1618,11 +1372,6 @@ class AutoReplyLoop:
                 self._pause("slow_generation", breaker=True)
             return
         self.slow_gen_consecutive = 0
-        # Appearance guard, layer 2: on any turn without a successful
-        # capture, a paraphrase the input patterns missed must still
-        # not produce a seeing-claim. Replace (not discard) so the
-        # peer gets the honest cannot-see answer. Vision-success
-        # turns may describe, grounded in the VLM description.
         if not vision_ok and not appearance_guarded \
                 and appearance_claim_in_output(reply):
             self.appearance_guard_total += 1
@@ -1641,8 +1390,6 @@ class AutoReplyLoop:
                 self._discard_reply(speaker, texts, "output_guard",
                                     guard=guard)
                 return
-            # Canned guard replies are exempt from the repeat breaker:
-            # asking about appearance three times must not pause chat.
             if not appearance_guarded \
                     and len(self.recent_replies) >= 2 and all(
                     _similar(reply, prev) for prev in self.recent_replies):
@@ -1652,8 +1399,6 @@ class AutoReplyLoop:
                 if not self.paused:
                     self._pause("repeat_reply", breaker=True)
                 return
-        # Re-check after generation: a stop file / time limit / external
-        # say may have landed while the LLM was working.
         self._check_time_limit()
         self._check_stop_file()
         if self.paused:
@@ -1704,9 +1449,6 @@ class AutoReplyLoop:
                             error=str(e)[:200])
         self._event("reply", say_ok=res.get("ok"),
                     say_sec=round(self.clock() - say_t0, 3), **common)
-        # Voice follows chat: say has already gone out, synthesis and
-        # speak happen after (side thread by default). No-op unless a
-        # TTS callable was wired in.
         self._dispatch_voice(speaker, reply)
 
     def run(self, duration_sec=None, stop_event=None):
@@ -1720,8 +1462,6 @@ class AutoReplyLoop:
                 break
             try:
                 if not self._drained:
-                    # Never reply to backlog: if draining fails, back off
-                    # and retry instead of polling undrained.
                     self.drain_backlog()
                 self.poll_once()
                 self._record_success("poll")
@@ -1745,10 +1485,7 @@ class AutoReplyLoop:
         return self.events
 
 
-# --- real adapters --------------------------------------------------------
-
 class McpStdioClient:
-    """Minimal MCP client over stdio (same wire shape as local-loop)."""
 
     def __init__(self, env_extra, server_py):
         env = dict(os.environ)
@@ -1829,9 +1566,6 @@ def make_jev_via_mcp(mcp):
     return jev
 
 
-# Local endpoints must never go through an ambient HTTP(S)_PROXY: in the
-# VM the proxy env silently swallows 127.0.0.1 requests (measured
-# 2026-12-21, RemoteDisconnected), so both HTTP adapters bypass it.
 _NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -1880,8 +1614,6 @@ def make_llm_http(url, model="agent", max_tokens=160, temperature=0.7,
 
 
 def _voice_text(text):
-    """Strip symbols/emoji VOICEVOX cannot read (they would otherwise
-    count as synthesis failures); keep speech punctuation."""
     text = re.sub(r"[\U0001F000-\U0001FAFF☀-➿♪♫★☆♥♡※＊*#`_~^|\\<>{}\[\]]",
                   "", text or "")
     return re.sub(r"\s+", " ", text).strip()
@@ -1890,16 +1622,6 @@ def _voice_text(text):
 def make_voicevox_tts(url="http://127.0.0.1:50021", speaker=46,
                       timeout_sec=10.0, tmp_dir=None, opener=None,
                       probe=False):
-    """VOICEVOX adapter: text -> 48 kHz mono s16 WAV temp file (0600).
-
-    audio_query + synthesis against the local VOICEVOX engine (desktop
-    127.0.0.1:50021, speaker 46 = VOICEVOX speaker; measured 2026-12-22 at
-    query 0.007s + synthesis 0.862s for a 3.41s line), then
-    convert_wav_48k_mono_s16. The caller (AutoReplyLoop) owns the
-    returned file and deletes it after playback duration + margin.
-    Raises on any failure; the loop records it and keeps chatting.
-    Local endpoint, so the proxy-bypassing opener is used like the
-    other adapters."""
     base = str(url).rstrip("/")
     parsed = urllib.parse.urlparse(base)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -1907,15 +1629,12 @@ def make_voicevox_tts(url="http://127.0.0.1:50021", speaker=46,
     speaker = int(speaker)
     open_url = (opener or _NO_PROXY).open
     if tmp_dir:
-        # Absolute: the speak tool/body may resolve relative paths
-        # against a different working directory.
         tmp_dir = os.path.abspath(tmp_dir)
         os.makedirs(tmp_dir, exist_ok=True)
         try:
             os.chmod(tmp_dir, 0o700)
         except OSError:
             pass
-    # Sweep our own stale temp files (e.g. left by a killed process).
     sweep_dir = tmp_dir or tempfile.gettempdir()
     try:
         cutoff = time.time() - 3600
@@ -1930,8 +1649,6 @@ def make_voicevox_tts(url="http://127.0.0.1:50021", speaker=46,
     except OSError:
         pass
     if probe:
-        # Fail at wiring time (degrade to chat-only + text-only
-        # announcement) rather than promising a voice that is down.
         req = urllib.request.Request(f"{base}/version")
         with open_url(req, timeout=min(timeout_sec, 5.0)) as r:
             r.read(4096)
@@ -1949,7 +1666,7 @@ def make_voicevox_tts(url="http://127.0.0.1:50021", speaker=46,
             query = r.read(1024 * 1024 + 1)
         if len(query) > 1024 * 1024:
             raise ValueError("audio_query response too large")
-        json.loads(query)               # validate before synthesis
+        json.loads(query)
         t_query = time.monotonic() - t0
         req = urllib.request.Request(
             f"{base}/synthesis?speaker={speaker}", data=query,
@@ -1997,16 +1714,6 @@ def make_vision_describe(call_tool, capture_dir,
                          capture_timeout_sec=5.0, vlm_timeout_sec=10.0,
                          gaze_wait_sec=2.0, opener=None, probe=False,
                          clock=time.monotonic, sleep=time.sleep):
-    """Vision adapter: look_at(speaker) -> SeeView file capture ->
-    local VLM description. The JPEG is deleted right after the VLM
-    call, success or failure (design section 7: images not retained).
-    Raises on any failure; the loop answers with a canned text.
-
-    Capture protocol is the proven file round-trip (vision/README):
-    write see-request.json {seq, gaze} in capture_dir (0700), the
-    YokaView player answers view-<seq>.jpg + view-<seq>.json.
-    A frame counts only when meta connected=true and the JPEG is not
-    blank-sized (connection success != world loaded, F-021)."""
     if not capture_dir:
         raise ValueError("vision capture dir is required")
     capture_dir = os.path.abspath(capture_dir)
@@ -2036,7 +1743,6 @@ def make_vision_describe(call_tool, capture_dir,
             def remaining():
                 return deadline - clock()
 
-            # Gaze first: camera looks where the body actually faces.
             gaze = {"facingDeg": 0.0, "headPitchDeg": 0.0}
             try:
                 res = call_tool("look_at", {
@@ -2050,7 +1756,7 @@ def make_vision_describe(call_tool, capture_dir,
                         gaze["headPitchDeg"] = float(
                             res["headPitchDeg"])
             except Exception:
-                pass        # capture anyway; gaze metadata says so
+                pass
             try:
                 state = call_tool("body_state", {}) or {}
                 if isinstance(state, dict) and state.get("ok"):
@@ -2132,7 +1838,6 @@ def make_vision_describe(call_tool, capture_dir,
                     "gaze": gaze,
                 }
             finally:
-                # Images are never retained (design section 7).
                 for path in (img_path, meta_path):
                     try:
                         os.unlink(path)
@@ -2143,12 +1848,12 @@ def make_vision_describe(call_tool, capture_dir,
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap = argparse.ArgumentParser(description="Basis AI automatic chat-reply loop")
     ap.add_argument("--mcp-server", default=os.environ.get(
         "MCP_SERVER_PY",
         os.path.join(os.path.dirname(os.path.abspath(__file__)),
                      "..", "mcp-server", "mcp_server.py")))
-    ap.add_argument("--bot-port", default=os.environ.get("BOT_PORT", "4301"))
+    ap.add_argument("--bot-port", default=os.environ.get("BOT_PORT", "4299"))
     ap.add_argument("--bot-ip", default=os.environ.get("BOT_IP", "127.0.0.1"))
     ap.add_argument("--bot-name", default=os.environ.get("BOT_NAME", "AgentMCP"))
     ap.add_argument("--llm-url", default=os.environ.get(
@@ -2159,8 +1864,6 @@ def main(argv=None):
     ap.add_argument("--duration", type=float, default=0,
                     help="seconds to run (0 = until Ctrl-C)")
     ap.add_argument("--events-out", default="")
-    ap.add_argument("--allow-resident", action="store_true",
-                    help="allow BOT_PORT=4299 (resident). Off by default.")
     voice_env = parse_voice_env()
     ap.add_argument("--voice", action=argparse.BooleanOptionalAction,
                     default=voice_env["voice_enabled"],
@@ -2193,9 +1896,6 @@ def main(argv=None):
                     help="local VLM endpoint (env AUTO_REPLY_VLM_URL)")
     args = ap.parse_args(argv)
 
-    if str(args.bot_port) == "4299" and not args.allow_resident:
-        ap.error("BOT_PORT=4299 is the resident server; use a test port "
-                 "(e.g. 4301) or pass --allow-resident explicitly")
     if not os.environ.get("BOT_PASSWORD"):
         ap.error("BOT_PASSWORD env is required (never pass it as an argument)")
 
@@ -2206,8 +1906,6 @@ def main(argv=None):
         if os.environ.get(key):
             env[key] = os.environ[key]
     if args.voice:
-        # Idle-silence speak source on the body (speak errors without
-        # it); restrict speak to the voice temp dir when one is set.
         env["BOT_SPEAK"] = "1"
         if args.voice_tmp_dir:
             env["BOT_SPEAK_DIR"] = os.path.abspath(args.voice_tmp_dir)
@@ -2242,7 +1940,7 @@ def main(argv=None):
                     "vision_capture_timeout_sec"],
                 vlm_timeout_sec=vision_env["vision_vlm_timeout_sec"],
                 probe=True)
-            peer_names_fn = lambda: [  # noqa: E731
+            peer_names_fn = lambda: [
                 p.get("name") for p in
                 (mcp.call_tool("list_peers", {}) or {}).get("peers", [])]
             print(f"[auto-reply] vision on: capture="

@@ -1,10 +1,3 @@
-// Simulation tests for the shipped PoseController (compiled together
-// with the exact body-layer source file; see run-pose-tests.sh).
-// Checks the free-control contract: named joints in degrees with the
-// same sign meaning on both sides, anatomical clamps reported, absurd
-// values rejected, angular-speed limit stretches transitions,
-// keyframe interpolation, two-bone IK reach geometry, hold timeout
-// releases to idle, reset/stop fade, re-command continuity.
 using System;
 using System.Collections.Generic;
 using BasisNetworkClientConsole;
@@ -23,8 +16,7 @@ public static class PoseControllerTests
 
     public static int Main()
     {
-        // Basic pose: right arm overhead (left-convention z=-150),
-        // final slot space must mirror to +150 on the right slot.
+
         string err = PoseController.StartPose(
             J("right_upper_arm", 0, 0, -150), null, 0.6, 3.0, 1.0, 0, 100.0);
         Check("pose-accepted", err == null, err ?? "");
@@ -35,17 +27,15 @@ public static class PoseControllerTests
               !PoseController.TryOverride(5, 2, 101.0, out _, out _), "");
         Check("pose-active", PoseController.IsActive(101.0)
               && PoseController.Kind == "pose", PoseController.Kind ?? "null");
-        // Hold 3s + transition, then release fade, then idle.
+
         Check("pose-releases-after-hold", !PoseController.IsActive(105.0)
               && !PoseController.TryOverride(6, 2, 105.0, out _, out _), "");
 
-        // Same sign meaning both sides: left overhead z=-150 stays -150.
         PoseController.StartPose(J("left_upper_arm", 0, 0, -150),
                                  null, 0.6, 3.0, 1.0, 0, 200.0);
         PoseController.TryOverride(5, 2, 201.0, out float lz, out _);
         Check("pose-left-same-sign", Math.Abs(lz + 150f) < 0.01, $"lz={lz:F1}");
 
-        // Anatomical clamp reported: elbow flexion 300 -> 160, listed.
         err = PoseController.StartPose(J("right_elbow", 0, 300, 0),
                                        null, 0.6, 3.0, 1.0, 0, 300.0);
         var sampled = PoseController.SampleJoints(301.0, out _);
@@ -55,7 +45,6 @@ public static class PoseControllerTests
               PoseController.LastClamped.Contains("right_elbow"),
               string.Join(",", PoseController.LastClamped));
 
-        // Absurd / unknown / non-finite rejected, previous pose untouched.
         Check("absurd-rejected", PoseController.StartPose(
             J("spine", 720, 0, 0), null, 0.6, 3.0, 1.0, 0, 302.0) != null, "");
         Check("unknown-joint-rejected", PoseController.StartPose(
@@ -65,28 +54,24 @@ public static class PoseControllerTests
         Check("empty-rejected", PoseController.StartPose(
             new Dictionary<string, float[]>(), null, 0.6, 3.0, 1.0, 0, 302.0) != null, "");
 
-        // Angular-speed limit: 218deg swing at 240deg/s needs >=1.36s
-        // even if 0.1s requested (smoothstep peak = 1.5x average).
         PoseController.StopImmediate();
         PoseController.StartPose(J("right_upper_arm", 0, 0, -150),
                                  null, 0.1, 3.0, 1.0, 240.0, 400.0);
         double adj = PoseController.LastAdjustedTransitionSec;
         Check("speed-limit-stretches", adj >= 1.3, $"transition={adj:F2}s");
-        // Peak sampled angular velocity stays under the limit.
+
         float prev = float.NaN, peakVel = 0;
         for (double t = 400.0; t <= 400.0 + adj; t += 0.02)
         {
             var s = PoseController.SampleJoints(t, out float ww);
             if (!s.TryGetValue(6, out float[] v)) continue;
-            float effective = 68f * (1 - ww) + v[2] * ww; // blend from standing
+            float effective = 68f * (1 - ww) + v[2] * ww;
             if (!float.IsNaN(prev))
                 peakVel = Math.Max(peakVel, Math.Abs(effective - prev) / 0.02f);
             prev = effective;
         }
         Check("speed-limit-peak", peakVel <= 260f, $"peakVel={peakVel:F0}deg/s");
 
-        // Trajectory: three keys, partial joints carry forward,
-        // interpolation hits the middle key and ends released.
         PoseController.StopImmediate();
         var keys = new List<Tuple<double, IDictionary<string, float[]>,
                                   IDictionary<string, float[]>>>
@@ -109,7 +94,7 @@ public static class PoseControllerTests
         Check("trajectory-interpolates", between.TryGetValue(6, out float[] bv)
               && bv[1] > 20f && bv[1] < 65f, $"y={bv?[1]:F1}");
         Check("trajectory-releases", !PoseController.IsActive(503.0), "");
-        // Non-increasing times rejected.
+
         var bad = new List<Tuple<double, IDictionary<string, float[]>,
                                  IDictionary<string, float[]>>>
         {
@@ -119,7 +104,6 @@ public static class PoseControllerTests
         Check("trajectory-order-rejected",
               PoseController.StartTrajectory(bad, 1.0, 0, 510.0) != null, "");
 
-        // Fingers: curl + splay, clamped.
         var fingers = new Dictionary<string, float[]>
         {
             { "right_index", new[] { 0f } },
@@ -134,33 +118,29 @@ public static class PoseControllerTests
               && Math.Abs(midCurl - 1f) < 0.01 && Math.Abs(midSplay - 0.5f) < 0.01
               && fw > 0.99f, $"idx={idxCurl:F2} mid={midCurl:F2}/{midSplay:F2}");
 
-        // Reach IK: right hand forward at shoulder height.
         PoseController.StopImmediate();
         err = PoseController.SolveReach("right_hand",
             new[] { 0.20f, 0.45f, 0.55f }, out var reachJoints,
             out bool distClamped, out float reached);
         Check("reach-solved", err == null && !distClamped
               && Math.Abs(reached - 0.55f) < 0.01, err ?? $"d={reached:F2}");
-        // Forward kinematics check with the generic proportions:
-        // upper arm direction from angles, elbow flexion closes the chain.
+
         float[] ua = reachJoints[6]; float[] fa = reachJoints[10];
-        // Left-convention angles; right arm rest dir +X, mirrored Y/Z.
-        double thZ = -ua[2] * Math.PI / 180.0;  // final slot z
-        double thY = -ua[1] * Math.PI / 180.0;  // final slot y
-        // R = Ry(thY) * Rz(thZ) applied to (1,0,0) (x-rotation is 0).
+
+        double thZ = -ua[2] * Math.PI / 180.0;
+        double thY = -ua[1] * Math.PI / 180.0;
+
         double[] d1 =
         {
             Math.Cos(thY) * Math.Cos(thZ),
             Math.Sin(thZ),
             -Math.Sin(thY) * Math.Cos(thZ),
         };
-        // Elbow: forearm direction = upper direction rotated by flexion
-        // toward forward-down plane; magnitude check via law of cosines
-        // is already exact, so verify flexion is sane for d=0.55.
+
         Check("reach-elbow-flexion", fa[1] > 30f && fa[1] < 90f,
               $"flexion={fa[1]:F0} upperDir=({d1[0]:F2},{d1[1]:F2},{d1[2]:F2})");
         Check("reach-forward", d1[2] > 0.5, $"dirZ={d1[2]:F2}");
-        // Out-of-range target clamps distance, absurd target rejected.
+
         PoseController.SolveReach("left_hand", new[] { -0.2f, 0.45f, 1.5f },
             out _, out bool farClamped, out float farReached);
         Check("reach-distance-clamped", farClamped && farReached <= 0.70f,
@@ -170,25 +150,23 @@ public static class PoseControllerTests
             out _) != null, "");
         Check("reach-bad-limb-rejected", PoseController.SolveReach(
             "tail", new[] { 0f, 0f, 0.5f }, out _, out _, out _) != null, "");
-        // Foot reach: right foot forward-down (a step).
+
         err = PoseController.SolveReach("right_foot",
             new[] { 0.10f, -0.75f, 0.35f }, out var footJoints, out _, out _);
         Check("reach-foot", err == null
-              && footJoints[8][0] < -10f      // thigh swings forward (x<0)
-              && footJoints[12][0] > 5f,      // knee flexes
+              && footJoints[8][0] < -10f
+              && footJoints[12][0] > 5f,
               err ?? $"thighX={footJoints[8][0]:F0} kneeX={footJoints[12][0]:F0}");
 
-        // Re-command continuity: mid-pose retarget starts from current.
         PoseController.StopImmediate();
         PoseController.StartPose(J("spine", 40, 0, 0), null, 2.0, 5.0, 1.0, 0, 800.0);
         float bw; var beforeRaw = PoseController.SampleJoints(801.0, out bw)[0][0];
-        var before = 5f * (1 - bw) + beforeRaw * bw; // effective on-body angle
+        var before = 5f * (1 - bw) + beforeRaw * bw;
         PoseController.StartPose(J("spine", -20, 0, 0), null, 1.0, 5.0, 1.0, 0, 801.0);
         var after = PoseController.SampleJoints(801.01, out _)[0][0];
         Check("recommand-continuity", Math.Abs(after - before) < 2f,
               $"before={before:F1} after={after:F1}");
 
-        // Reset fades fast; stop-immediate clears.
         PoseController.Reset(0.3, 802.0);
         Check("reset-fades", PoseController.IsActive(802.1)
               && !PoseController.IsActive(803.0), "");
@@ -196,20 +174,16 @@ public static class PoseControllerTests
         PoseController.StopImmediate();
         Check("stop-immediate", !PoseController.IsActive(900.1), "");
 
-        // Hold cap: asking 999s holds at most MaxHoldSec.
         PoseController.StartPose(J("spine", 30, 0, 0), null, 0.6, 999.0, 1.0, 0, 1000.0);
         Check("hold-capped", PoseController.IsActive(1029.0)
               && !PoseController.IsActive(1032.0), "");
 
-        // Weight blends with gait/base.
         PoseController.StopImmediate();
         PoseController.StartPose(J("left_upper_arm", 0, 0, -100),
                                  null, 0.6, 3.0, 0.5, 0, 1100.0);
         PoseController.TryOverride(5, 2, 1101.0, out _, out float halfW);
         Check("weight-blend", Math.Abs(halfW - 0.5f) < 0.01, $"w={halfW:F2}");
 
-        // ── All-joints sweep (2026-12-24): every wire slot + hips +
-        // every finger accepts a pose and samples back driven.
         PoseController.StopImmediate();
         var all = new Dictionary<string, float[]>
         {
@@ -254,7 +228,6 @@ public static class PoseControllerTests
                 && Math.Abs(fc - 0.6f) < 0.01 && Math.Abs(fs - 0.2f) < 0.01;
         Check("all-fingers-driven", allFingersOk, "");
 
-        // Hips-only pose (crouch) and hips clamps reported.
         PoseController.StopImmediate();
         err = PoseController.StartPose(
             new Dictionary<string, float[]>
@@ -262,8 +235,7 @@ public static class PoseControllerTests
                 { "hips", new[] { 200f, 0f, 0f } },
                 { "hips_offset", new[] { 0f, -2f, 0f } },
             }, null, 0.6, 3.0, 1.0, 0, 1300.0);
-        // hips_offset -2m is at the absurd boundary: rejected or clamped
-        // to -0.9; either way it must not pass through raw.
+
         bool hipsClampOk = err != null || (PoseController.TryHips(1302.0,
             out float[] cRot, out float[] cOff)
             && Math.Abs(cRot[0] - 120f) < 0.01
@@ -274,13 +246,12 @@ public static class PoseControllerTests
         Check("hips-absurd-rejected", PoseController.StartPose(
             J("hips_offset", 0, -5f, 0), null, 0.6, 3.0, 1.0, 0, 1303.0) != null, "");
 
-        // Restricted wire axes clamp to 0 and report (not silent).
         PoseController.StopImmediate();
         err = PoseController.StartPose(new Dictionary<string, float[]>
         {
-            { "right_elbow", new[] { 0f, 90f, 45f } },   // z dropped
-            { "left_shoulder", new[] { 30f, 0f, 10f } },  // x dropped
-            { "right_toes", new[] { 20f, 30f, 30f } },    // y/z dropped
+            { "right_elbow", new[] { 0f, 90f, 45f } },
+            { "left_shoulder", new[] { 30f, 0f, 10f } },
+            { "right_toes", new[] { 20f, 30f, 30f } },
         }, null, 0.6, 3.0, 1.0, 0, 1400.0);
         var rSampled = PoseController.SampleJoints(1401.0, out _);
         Check("restricted-axes-zeroed", err == null
@@ -293,7 +264,6 @@ public static class PoseControllerTests
               && PoseController.LastClamped.Contains("right_toes"),
               string.Join(",", PoseController.LastClamped));
 
-        // Trajectory can carry hips (crouch down and back up).
         PoseController.StopImmediate();
         var crouch = new List<Tuple<double, IDictionary<string, float[]>,
                                     IDictionary<string, float[]>>>

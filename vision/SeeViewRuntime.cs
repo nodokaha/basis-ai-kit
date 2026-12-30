@@ -3,43 +3,6 @@ using System;
 using System.IO;
 using Basis.Scripts.Networking;
 
-// Working-copy only: runtime (player) version of the MCP `see` capture
-// service. Editor original: mcp-phase0/vision/SeeView.cs (Assets/Editor).
-// This version has no Editor API dependency, so it ships in a standalone
-// Linux player: it auto-connects as an observer peer, watches
-// see-request.json in the capture directory, and answers with
-// view-<seq>.jpg + view-<seq>.json (first-person RenderTexture capture
-// along the body layer's gaze direction, same protocol as the editor
-// version; see vision/README.md). It also drops view-auto-<n>.jpg on an
-// interval and keeps see-status.json / seeview-results.txt in the capture
-// directory. Touching a file named "see-quit" in the capture directory
-// shuts the player down cleanly.
-//
-// Configuration (command-line arg wins over environment variable):
-//   --see-server=ws://host:port   SEE_SERVER_URL   (default ws://127.0.0.1:14499)
-//        A ws:// or wss:// URL selects the websocket stack; a plain
-//        host[:port] selects litenetlib (UDP) unless overridden.
-//   --see-port=N                  SEE_SERVER_PORT  (overrides URL port)
-//   --see-stack=websocket|litenetlib  SEE_NETWORK_STACK
-//   --see-name=YokaView           SEE_DISPLAY_NAME (default YokaView)
-//   --see-password-file=PATH      SEE_PASSWORD_FILE (preferred; file is
-//        read once, trailing newline trimmed, never logged)
-//                                  SEE_PASSWORD / REC_SERVER_PASSWORD (env only)
-//   --see-capture-dir=PATH        SEE_CAPTURE_DIR  (default ./see-capture)
-//   --see-target=AgentMCP          SEE_TARGET_NAME  (peer whose head the
-//        camera sits at; default AgentMCP)
-//   --see-connect=0|1             SEE_CONNECT      (default 1; 0 = capture
-//        only, no server connection)
-//   --see-reconnect=0|1           SEE_RECONNECT    (default 0; retry Connect
-//        every SEE_CONNECT_TIMEOUT seconds while not connected)
-//   --see-serve-seconds=N         SEE_SERVE_SECONDS (default 0 = run until
-//        see-quit; >0 quits after N seconds, for smoke tests)
-//   --see-auto-seconds=N          SEE_AUTO_SECONDS (default 10; 0 = off)
-//   --see-width=N --see-height=N  SEE_WIDTH / SEE_HEIGHT (default 1280x720)
-//   --see-disable                 SEE_DISABLE=1    (do not start at all)
-//
-// In the Editor this stays inert unless SEE_RUNTIME=1 / --see-runtime is
-// given, so Editor Play with the editor SeeView does not double-connect.
 public sealed class SeeViewRuntime : MonoBehaviour
 {
     sealed class Config
@@ -47,7 +10,7 @@ public sealed class SeeViewRuntime : MonoBehaviour
         public string Server = "ws://127.0.0.1:14499";
         public int PortOverride = -1;
         public string Stack = "";
-        public string DisplayName = "YokaView";
+        public string DisplayName = "AgentView";
         public string PasswordFile = "";
         public string CaptureDir = "";
         public string TargetName = "AgentMCP";
@@ -58,10 +21,7 @@ public sealed class SeeViewRuntime : MonoBehaviour
         public double AutoSeconds = 10;
         public int Width = 1280;
         public int Height = 720;
-        // CameraMode "first" (default, eye of target) or "third":
-        // camera at target + CameraOffset (world axes), looking at the
-        // target's mid-body. Third person exists so recordings can show
-        // the target avatar itself (e.g. gait checks); see stays first.
+
         public string CameraMode = "first";
         public Vector3 CameraOffset = new Vector3(3.2f, 1.4f, -3.2f);
     }
@@ -165,7 +125,7 @@ public sealed class SeeViewRuntime : MonoBehaviour
             Server = Opt("--see-server", "SEE_SERVER_URL", "ws://127.0.0.1:14499"),
             PortOverride = OptInt("--see-port", "SEE_SERVER_PORT", -1),
             Stack = Opt("--see-stack", "SEE_NETWORK_STACK", ""),
-            DisplayName = Opt("--see-name", "SEE_DISPLAY_NAME", "YokaView"),
+            DisplayName = Opt("--see-name", "SEE_DISPLAY_NAME", "AgentView"),
             PasswordFile = Opt("--see-password-file", "SEE_PASSWORD_FILE", ""),
             CaptureDir = Opt("--see-capture-dir", "SEE_CAPTURE_DIR", ""),
             TargetName = Opt("--see-target", "SEE_TARGET_NAME", "AgentMCP"),
@@ -216,9 +176,6 @@ public sealed class SeeViewRuntime : MonoBehaviour
             ? "websocket" : "litenetlib";
     }
 
-    // Split the configured server into the (Ip, Port) pair Basis expects:
-    // websocket keeps the full ws:// URL in Ip (editor behaviour), plain
-    // host[:port] splits into host + port.
     void ResolveEndpoint(out string ip, out ushort port)
     {
         string server = cfg.Server.Trim();
@@ -326,8 +283,6 @@ public sealed class SeeViewRuntime : MonoBehaviour
         }
         wasConnected = connected;
 
-        // Capture serving runs whether or not the server connection is up;
-        // metadata carries "connected" so callers can judge the frame.
         if (Elapsed - lastPoll >= 0.05)
         {
             lastPoll = Elapsed;
@@ -383,11 +338,7 @@ public sealed class SeeViewRuntime : MonoBehaviour
         if (seq < 0 || seq == lastSeq) return;
         if (Elapsed - lastRequestAttempt < 0.5) return;
         lastRequestAttempt = Elapsed;
-        // lastSeq advances only after a successful capture, so a request
-        // that arrives before the camera exists is retried, not lost.
-        // Gaze direction from the body layer, via the MCP server. Absent
-        // (body unreachable / old requester): keep the last direction and
-        // say so in the metadata instead of silently aiming at a peer.
+
         float facing = lastFacingDeg, pitch = lastPitchDeg;
         string gazeSource = hasGaze ? "last-gaze" : "neutral";
         if (ParseFloatField(text, "\"facingDeg\"", out float f))
@@ -429,7 +380,6 @@ public sealed class SeeViewRuntime : MonoBehaviour
         return long.TryParse(text.Substring(j, k - j), out long v) ? v : -1;
     }
 
-    // Minimal field reader for the flat request JSON: "key": <number>.
     static bool ParseFloatField(string text, string key, out float value)
     {
         value = 0f;
@@ -450,9 +400,6 @@ public sealed class SeeViewRuntime : MonoBehaviour
             System.Globalization.CultureInfo.InvariantCulture, out value);
     }
 
-    // Exact peer lookup: remote peers surface as "[Audio] <name>" (and
-    // similar suffixed objects). A plain Contains("Companion") would also
-    // match Companion2, so require the name to end the object name.
     static Vector3? FindPeer(string name)
     {
         Vector3? fallback = null;
@@ -467,12 +414,6 @@ public sealed class SeeViewRuntime : MonoBehaviour
         return fallback;
     }
 
-    // First-person: camera at the target peer's head, looking along the
-    // body layer's gaze direction (facingDeg/headPitchDeg). Convention:
-    // yaw = atan2(dx, dz) (0 = +Z, + toward +X) is Unity's Y-rotation for
-    // a camera whose forward starts at +Z, and headPitchDeg + = looking
-    // down is Unity's +X rotation, so Quaternion.Euler(pitch, facing, 0)
-    // reproduces the body's facing. Peer positions are metadata only.
     string Capture(string fileName, long? seq,
                    float facingDeg, float pitchDeg, string gazeSource)
     {
@@ -505,8 +446,7 @@ public sealed class SeeViewRuntime : MonoBehaviour
         if (string.Equals(cfg.CameraMode, "third",
                 StringComparison.OrdinalIgnoreCase))
         {
-            // Recording camera: fixed world offset from the target,
-            // looking at mid-body so legs/arms/gait are in frame.
+
             eye = new Vector3(targetPeer.x, 0f, targetPeer.z) + cfg.CameraOffset;
             target = new Vector3(targetPeer.x, 0.9f, targetPeer.z);
             cam.transform.position = eye;
@@ -514,10 +454,9 @@ public sealed class SeeViewRuntime : MonoBehaviour
         }
         else
         {
-            // Slightly in front of the head so the target's own avatar does not
-            // block the view (first-person cameras sit at the eyes).
+
             eye = head + fwd * 0.35f;
-            target = eye + fwd * 5f; // direction point, not a peer
+            target = eye + fwd * 5f;
             cam.transform.position = eye;
             cam.transform.rotation = rot;
         }

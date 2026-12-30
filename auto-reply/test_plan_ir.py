@@ -56,14 +56,12 @@ class TestParLifting(unittest.TestCase):
         self.assertEqual(rewrite(plan), plan)
 
     def test_move_and_capture_not_lifted(self):
-        # locomotion/visionはタイミング意味論未確定のため保守側
         for plan in [("seq", ("move-to", 1, 2), ("speak", "owner", "x")),
                      ("seq", ("capture",), ("speak", "owner", "x")),
                      ("seq", ("gesture", "wave"), ("capture",))]:
             self.assertEqual(rewrite(plan), plan)
 
     def test_triple_only_one_pair_lifts(self):
-        # gesture+speakがparに、poseはbody競合でseqに残る
         plan = ("seq", ("gesture", "wave"), ("speak", "owner", "x"),
                 ("pose", "bow"))
         self.assertEqual(rewrite(plan),
@@ -100,7 +98,6 @@ class TestMoveBounds(unittest.TestCase):
                       move_bounds=(-5.0, 5.0, -5.0, 5.0))
         self.assertTrue(check_plan(("move-to", 104.0, 47.0), scene).accepted)
         self.assertFalse(check_plan(("move-to", 106.0, 50.0), scene).accepted)
-        # 絶対座標が小さくてもhomeから遠ければ範囲外
         self.assertFalse(check_plan(("move-to", 0.0, 0.0), scene).accepted)
 
     def test_bounds_from_samples(self):

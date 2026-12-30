@@ -1,13 +1,12 @@
-# 身体の動き：ロボット業界参考の設計と試作（2026-12-24）
+# 身体の動き
 
-owner「体動かせるようにできるかな ロボット業界参考に」への回答。
-原則は不変：**判断はAI、身体層は補間・実行のみ、無指令は静止**。
+原則：**判断はAI、身体層は補間・実行のみ、無指令は静止**。
 ロボット業界の分け方で言うと、AI＝行動木／プランナ、身体層＝ローカル
 コントローラ＋速度スムーザ、に当たる。
 
-## 1. 現状棚卸し（試作前）
+## 1. 課題
 
-| 項目 | 試作前 | 問題 |
+| 項目 | 素朴な実装 | 問題 |
 |---|---|---|
 | 移動速度 | 等速1.4m/s直進（3D直線） | 発進・停止が速度の段差（無限ジャーク）。滑って見える |
 | 加減速 | なし。到達半径0.05mで瞬間停止 | 止まり方がロボット的でなく、到達直前まで全速 |
@@ -59,9 +58,9 @@ owner「体動かせるようにできるかな ロボット業界参考に」�
 - **視覚サーボ**：seeは撮影0.3〜0.7s＋VLM秒単位で、実時間制御には
   遅すぎる。AIが画像を見てウェイポイントを選ぶ形が正しい。
 
-## 3. 試作実装
+## 3. 実装
 
-- `Client/MotionController.cs`（新規、依存なし純粋クラス）：
+- `Client/MotionController.cs`（依存なし純粋クラス）：
   ジャーク制限プロファイル、制動曲線接近、regulated pure pursuit、
   rotate-to-heading（75°超で先に回る）、ピアガバナ、歩行位相、
   停止（減速停止）、再指令ブレンド。
@@ -69,45 +68,13 @@ owner「体動かせるようにできるかな ロボット業界参考に」�
   look/face意図が無いときだけ体が進行方向を向く（明示意図が常に優先）。
   鮮度2秒以内のピア位置をガバナへ供給。
 - `FakePoseGenerator`：歩行スイング（上腿±24°、膝、腕の逆スイング±16°、
-  足首）を位相・振幅でブレンド。振幅0では従来の立ちポーズと完全一致。
+  足首）を位相・振幅でブレンド。振幅0では立ちポーズと完全一致。
 - `MovementSender`：歩行ボブ（約2cm、1周期2回）をワイヤコピーにのみ。
-- BotControl：`move_path x,y,z;x,y,z`、`stop`新設。pos/gazeに
-  speedMps・heading・slowedByPeer・gaitPhase/Amp・waypoints追加。
-- MCP：`move_path`（ウェイポイント配列）、`stop`ツール新設（計25）。
+- BotControl：`move_path x,y,z;x,y,z`、`stop`。pos/gazeに
+  speedMps・heading・slowedByPeer・gaitPhase/Amp・waypoints。
+- MCP：`move_path`（ウェイポイント配列）、`stop`ツール。
   move_toの説明に実行方式とガバナを明記。
 
-## 4. 検証（シミュレーション、出荷コードそのもの）
-
-`motion/run-motion-tests.sh`：出荷するMotionController.cs自体をmcsで
-コンパイルし、11Hz tickで駆動。**19/19 PASS**。
-
-- 直進5m：到達誤差0.000m、所要4.55s（等速時代3.57s、ランプ分+約1s）、
-  最大速度1.400m/s・最大加速度1.000m/s²・最大ジャーク4.00m/s³で上限内
-- 短距離0.5m：三角プロファイル、最高速0.63m/sで到達
-- 背後の目標：初期1秒の速度0.00（先に回る）、到達4.82s
-- ウェイポイント角（3m→3m直角）：経路長5.57m（折れ線6.00mを丸めた）、
-  角での最低速度0.85m/s（止まらない）、到達誤差0
-- ピアが進路上：ピアまで0.55mで停止、`slowedByPeer=true`、ピアが
-  消えれば再開して到達。横0.8mのピアは減速しつつ通過・到達
-- 停止指令：巡航1.4m/sから制動距離1.07mで静止、arrived=false
-- 移動中の再指令：速度不連続なし（1.40→1.37）
-- 歩行位相：移動距離と位相の誤差0.000周期、到達後アイドル静止・
-  振幅0へ収束
-- tick 5Hz/30Hzでも到達、行き過ぎなし
-
-未検証：①Unity実画面での歩行の見た目（脚スイングの符号・振幅は
-ポーズ表の軸規約からの推定で、目視未確認）②4301実機での往復
-（身体層の再ビルド・配置が要る）③実ピア相手のガバナ挙動。
-いずれも本番入室・常駐有効化なしで、4301リハーサル＋録画で確認できる。
-
-## 5. 次の一手（ownerの判断待ち）
-
-1. 4301リハーサル：新身体層ビルド→desktop配置→move/stop/path/ガバナ
-   実機往復＋Unity録画で歩行目視（符号が逆なら反転）
-2. パラメータ調整：巡航速度・加速度・スタンドオフ距離の好み
-3. 段階B（owner在室production-world統合試験）と合わせて、本番で歩いて近づく実証
-4. 将来：ワールド形状が取れたら経路計画（NavFn/A*相当）をAI側ツール化、
-   物への働きかけ（interact）と接続
 
 ## 出典
 - Nav2 Regulated Pure Pursuit: https://docs.nav2.org/jazzy/configuration_and_development/configuration_guide/controller_plugins/configuring_regulated_pp/
@@ -116,24 +83,3 @@ owner「体動かせるようにできるかな ロボット業界参考に」�
 - ORCA: https://gamma.cs.unc.edu/ORCA/publications/ORCA.pdf
 - proxemics zones: https://mdpi-res.com/d_attachment/electronics/electronics-14-03704/article_deploy/electronics-14-03704.pdf
 - 歩行位相・MPC歩行: https://kinemata.ahsandev.site/docs/humanoids/locomotion
-
-## 6. 4301リハーサル＋実画面録画（2026-12-24、ownerの選択）
-
-- desktop 4301（server-v59）＋AgentMCP（bot-motion）＋Companion＋
-  SeeViewプレイヤーで実機往復。脚本 `rehearse_motion4301.py`。
-  **20/20 PASS**：move_path到達、巡航最大1.39m/s、角の最低速度
-  0.91m/s（止まらない）、gaitAmp最大0.99・位相前進、接近
-  スタンドオフ0.56m、巡航1.07m/sからのstop減速静止、アイドル
-  ドリフト0。録画は basis-recording/agentmcp-motion.mp4
-  （実画面キャプチャ、記録 RECORDING-motion.md）。
-- 実機で見つけて直した2件：
-  1. `stop` がbotモード終了ワードと衝突（移動停止のはずが
-     プロセス終了）。quit/exitのみ終了に変更。
-  2. ガバナが停止半径内から離れる方向も止めて閉じ込めた。
-     離れる方向は常時許可。シミュレーションは20/20に更新。
-- 未検証のまま：脚スイングの符号・振幅の目視。プレースホルダ
-  アバターに脚が無いため。実アバターでの確認が残る。
-  三人称カメラ（SEE_CAMERA_MODE=third）はSeeViewRuntimeに
-  実装済み、プレイヤー再ビルド未実施。
-- 本番入室・常駐有効化・pushなし。常駐4299へは未反映
-  （bot-motionはテスト用コピー）。

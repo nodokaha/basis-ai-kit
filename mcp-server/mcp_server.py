@@ -1,102 +1,4 @@
 #!/usr/bin/env python3
-"""Basis MCP server — Phase 0 prototype (2026-12-07).
-
-Exposes high-level tools over MCP (stdio transport):
-
-    whoami      -> the bot's identity on the connected Basis server
-    list_peers  -> players this client knows about (join fill + broadcasts)
-    read_chat   -> recent chat this client received (plus its own sends)
-    say         -> send one chat message as the bot
-    speak       -> play one WAV utterance (48 kHz mono s16) through the
-                   voice path, then back to silence. Output only: there
-                   is no receive/decode tool (that waits on a consent /
-                   notice / retention policy). Needs the body started
-                   with BOT_SPEAK=1 (idle-silence source) or a WAV loop.
-
-AI-driven body tools (2026-12-08). The body layer interpolates and executes;
-every decision arrives through these tools — in AI mode (BASIS_BODY_MODE=ai)
-the body picks no gaze target and composes no idle motion on its own:
-
-    look_at     -> gaze at a peer (name or playerId) or a point "x,y,z";
-                   the head leads, the body follows
-    look_none   -> release the gaze (head eases back to neutral)
-    face        -> turn the body toward a peer or point
-    move_to     -> walk to a point (jerk-limited profile, approach scaling)
-    move_path   -> walk a waypoint route the AI supplies (pure-pursuit
-                   execution; the body never chooses the route)
-    stop        -> decelerate to a stop under profile limits
-    my_position -> the bot's current position and move state
-    nod / shake -> one-shot head gestures
-    gesture     -> one-shot limb gesture primitive (wave/raise_hand/point/
-                   bow/clap/arms_up/kick); joint-trajectory execution only
-    pose        -> free-form partial pose: named joints to named angles
-                   (degrees), held then released; fingers too
-    pose_trajectory -> keyframed joint trajectory (continuous motion)
-    reach       -> hand/foot target in body-local metres (two-bone IK)
-    pose_reset  -> release any free pose back to idle (fast fade)
-    body_state  -> gaze/body state incl. standing intents and move progress
-    body_mode   -> report or switch the decision mode ("ai" | "rule")
-    track_peers -> the position sense: where everyone else is, from the wire
-    speakers    -> the hearing sense: who has been heard, and how long ago
-    see         -> the vision sense: one frame from the modified client's
-                   first-person camera (this body's head position/gaze),
-                   returned as an MCP image content block plus metadata.
-                   The console body cannot render, so this needs the
-                   modified Unity client running beside it as a capture
-                   service (SEE_CAPTURE_DIR shared directory; see
-                   vision/README.md). Without it, see fails cleanly.
-
-Jev judgement tool (2026-12-16). A small local judgement model (System 1)
-answers timing/classification questions with calibrated probabilities; the
-AI (System 2) still decides what to do. jev_judge only suggests a body
-command, and executes it solely when the AI passes execute=true for the
-low-risk mappings (backchannel->nod, gesture->nod/shake, gaze->look_at).
-end_of_turn / interrupt are signals only — they never trigger speech.
-
-AccountServ tools (2026-12-15). The body carries its own AccountServ
-account, like a human user. Credentials live in the body layer's env/file
-(BOT_ACCOUNT_NAME / BOT_ACCOUNT_PASSWORD / BOT_ACCOUNT_FILE) and are never
-tool arguments:
-
-    account_state    -> AccountServ availability + configured account name
-    account_register -> register the configured account (once)
-    account_identify -> identify (challenge-response) as the configured account
-    account_logout   -> end the AccountServ session
-    account_status   -> ask the server who this connection is identified as
-
-Architecture (per design memo v0.3): the MCP server is a sidecar. It owns the
-body-layer process (the extended BasisNetworkClientConsole bot in bot mode),
-starts/stops it, and relays one-line control commands over the bot's stdin,
-reading JSON answers from BOTCTL>> lines in the bot's stdout. All Basis
-protocol work stays inside the body layer; the MCP layer only translates
-intent. Secrets (server password, DID private key) live in files/env on this
-side and are never passed as tool arguments.
-
-The MCP wire protocol is implemented directly on the standard library
-(JSON-RPC 2.0, newline-delimited) so the prototype has zero pip dependencies
-— it must run in bare verification guests. Tool names follow the task spec
-(whoami/list_peers/read_chat/say); the design memo's basis_* prefixed names
-are the intended production naming.
-
-Configuration (environment):
-    BOT_DLL          path to BasisNetworkClientConsole.dll (required)
-    DOTNET           dotnet executable (default: "dotnet")
-    BOT_WORKDIR      working directory for the bot (default: ./bot-work)
-    BOT_IP           Basis server host (default: 127.0.0.1)
-    BOT_PORT         Basis server UDP port (default: 4299)
-    BOT_PASSWORD     server password (required)
-    BOT_NAME         display name (default: AgentMCP)
-    BOT_IDENTITY_FILE  DID key file for this persona (F-002 persistence)
-    BOT_ACCOUNT_NAME / BOT_ACCOUNT_PASSWORD / BOT_ACCOUNT_FILE
-                     AccountServ credentials for this persona (env or 0600 file;
-                     forwarded to the body, never exposed as tool arguments)
-    BOT_SPEAK        "1" starts the body's idle-silence voice source so the
-                     speak tool can inject utterances (forwarded as
-                     BASIS_BOT_SPEAK=1; silent until speak, no buzzer).
-                     Without it (and without a WAV loop) speak errors.
-    BOT_SPEAK_DIR    optional: if set, speak only accepts WAV files under
-                     this directory (realpath-checked)
-"""
 
 import base64
 import json
@@ -352,7 +254,7 @@ TOOLS = [
     },
     {
         "name": "body_mode",
-        "description": "Report the body's decision mode, or switch it: \"ai\" (only commanded intents move the body; no autonomous gaze or idle) or \"rule\" (Phase 1 autonomous gaze + idle). Switching clears standing intents.",
+        "description": "Report the body's decision mode, or switch it: \"ai\" (only commanded intents move the body; no autonomous gaze or idle) or \"rule\" (autonomous gaze + idle). Switching clears standing intents.",
         "inputSchema": {
             "type": "object",
             "properties": {"mode": {"type": "string", "enum": ["ai", "rule"]}},
@@ -428,7 +330,6 @@ def log(*args):
 
 
 class BotBody:
-    """Owns the body-layer (bot) process and the BOTCTL command relay."""
 
     def __init__(self):
         dll = os.environ.get("BOT_DLL")
@@ -451,8 +352,6 @@ class BotBody:
                          ("BOT_ACCOUNT_FILE", "BASIS_ACCOUNT_FILE")):
             if os.environ.get(src):
                 env[dst] = os.environ[src]
-        # speak: idle-silence voice source in the body (silent until the
-        # speak tool injects an utterance; never the synthetic buzzer).
         if os.environ.get("BOT_SPEAK") == "1":
             env["BASIS_BOT_SPEAK"] = "1"
         dotnet = os.environ.get("DOTNET", "dotnet")
@@ -483,14 +382,12 @@ class BotBody:
                 except json.JSONDecodeError:
                     self.responses.put({"ok": False, "error": f"unparsable bot response: {payload[:200]}"})
             else:
-                # Body log stream: keep it off the JSON-RPC channel.
                 print(f"[body] {line}", file=sys.stderr, flush=True)
 
     def command(self, line, timeout=20):
         with self.lock:
             if self.proc.poll() is not None:
                 return {"ok": False, "error": "body process is not running"}
-            # Drain stale responses so pairing stays 1:1.
             while not self.responses.empty():
                 self.responses.get_nowait()
             self.proc.stdin.write(line + "\n")
@@ -516,11 +413,8 @@ class McpServer:
     def __init__(self, body):
         self.body = body
         self.jev_url = os.environ.get("JEV_GATEWAY_URL", "http://127.0.0.1:18090")
-        # CPU judgement (VM-local gateway) takes seconds per call and the
-        # first call after gateway start can exceed 10 s; the desktop GPU
-        # gateway answers in ~15 ms. Default must cover the slow case.
         self.jev_timeout = float(os.environ.get("JEV_TIMEOUT_SEC", "30"))
-        self.jev_last_execute = {}  # task -> monotonic time (nod spam guard)
+        self.jev_last_execute = {}
 
     def jev_judge(self, args):
         task = str(args.get("task", ""))
@@ -541,7 +435,6 @@ class McpServer:
         except Exception as e:
             return None, f"jev gateway unreachable at {self.jev_url}: {e}"
         decision = judgement.get("decision")
-        # 対応表（提案）。判断は AI 側に残し、execute は低リスク対応のみ。
         suggested = None
         if task == "backchannel" and decision == "yes":
             suggested = "nod"
@@ -565,27 +458,7 @@ class McpServer:
                 "no executable mapping (signal-only task or negative judgement)")
         return result, None
 
-    # ── tool implementations ────────────────────────────────────────────────
-
     def _gaze_snapshot(self):
-        """The body's current gaze direction, for the see camera.
-
-        The camera must look where the body is actually facing — not
-        auto-aim at a peer. facingDeg (bodyYaw + headYaw, world yaw with
-        0 = +Z, positive toward +X; the GazeController convention
-        atan2(dx, dz)) plus headPitchDeg (+ = looking down) fully
-        determine that direction, whatever produced it: a look_at target
-        (head leads, body follows), a face command (body turns, head
-        neutral), or look_none (head eased back to neutral on the body's
-        current heading). The standing intents ride along as metadata so
-        the caller can tell WHY the camera points that way.
-
-        Returns (gaze_dict_or_None, query_secs). A body that cannot
-        answer yields None and the capture service falls back to its
-        last known direction / neutral — see still works, it just cannot
-        claim the direction is the body's current one, and the result
-        metadata says so (gaze: null).
-        """
         body = getattr(self, "body", None)
         if body is None:
             return None, 0.0
@@ -616,19 +489,6 @@ class McpServer:
         return gaze, query_secs
 
     def see(self, args):
-        """Vision: ask the modified-client capture service for one frame.
-
-        Protocol (vision/README.md): SEE_CAPTURE_DIR is a directory shared
-        with the modified Unity client. We write see-request.json
-        {"seq": N, "requested_at": epoch, "gaze": {...}} where gaze is
-        the body layer's current facing (see _gaze_snapshot); the client
-        renders its first-person camera at the body's head along that
-        direction — never auto-aimed at a peer — and answers
-        view-<seq>.jpg plus view-<seq>.json (camera pos/direction/
-        timing). The reply carries the JPEG as an MCP image content
-        block (via _image_b64, stripped in handle()) and the metadata
-        as text, including the gaze the shot was taken with.
-        """
         cap_dir = os.environ.get("SEE_CAPTURE_DIR", "").strip()
         if not cap_dir:
             return None, ("see needs the modified client capture service: "
@@ -650,7 +510,6 @@ class McpServer:
         deadline = t0 + timeout
         while time.monotonic() < deadline:
             if os.path.isfile(img_path) and os.path.getsize(img_path) > 0:
-                # Let the writer finish before reading.
                 size1 = os.path.getsize(img_path)
                 time.sleep(0.05)
                 if os.path.getsize(img_path) != size1:
@@ -680,21 +539,9 @@ class McpServer:
         return None, (f"capture service did not answer within {timeout:.0f}s "
                       "(is the modified client running?)")
 
-    # 32 MiB ≈ 5.8 min at 48 kHz mono s16 — far past one utterance. The
-    # body enforces the same cap, so a direct BOTCTL caller is bounded too.
     SPEAK_MAX_BYTES = 32 * 1024 * 1024
 
     def speak(self, args):
-        """Validate wav_path on this side, then relay BOTCTL speak.
-
-        The body re-validates the WAV format strictly (PCM16/48k/mono) and
-        names the actual format on mismatch; here we only gate what must
-        never reach the one-line BOTCTL channel or the body's loader:
-        newline injection, non-.wav, missing/non-file, empty/oversize,
-        non-RIFF, and (if BOT_SPEAK_DIR is set) paths outside that tree.
-        The resolved absolute path is sent because the body's cwd is
-        BOT_WORKDIR, not this server's cwd.
-        """
         raw = args.get("wav_path")
         if not isinstance(raw, str) or not raw.strip():
             return None, "wav_path is empty"
@@ -761,8 +608,6 @@ class McpServer:
                 result = self.body.command(f"say {text}")
                 wait = max(0.0, min(120.0, float(args.get("wait_seconds", 0) or 0)))
                 if wait and result.get("ok"):
-                    # No ack exists to wait FOR (F-005); this holds a delivery
-                    # window open and says so, rather than faking confirmation.
                     t0 = time.monotonic()
                     time.sleep(wait)
                     result = dict(result)
@@ -778,8 +623,6 @@ class McpServer:
                 result = self.body.command(f"{name} {target}")
                 wait = max(0.0, min(120.0, float(args.get("wait_seconds", 0) or 0)))
                 if wait and result.get("ok"):
-                    # look_at converges on the head error; face on the body error
-                    # (errorDeg is head-vs-target and reads 0 for a bare face).
                     key = "errorDeg" if name == "look_at" else "bodyErrorDeg"
                     resolved_key = "lookResolved" if name == "look_at" else "bodyResolved"
                     t0 = time.monotonic(); polls = 0
@@ -854,8 +697,6 @@ class McpServer:
             result = self.body.command(line)
 
         elif name in ("pose", "pose_trajectory", "reach"):
-            # Free-form body control: validate shape/finiteness here,
-            # body layer enforces anatomical/speed limits authoritatively.
             import math as _math
             def _finite(obj):
                 if isinstance(obj, bool):
@@ -907,8 +748,6 @@ class McpServer:
             return None, result.get("error", "body error")
         return result, None
 
-    # ── JSON-RPC plumbing ───────────────────────────────────────────────────
-
     def handle(self, msg):
         method = msg.get("method", "")
         mid = msg.get("id")
@@ -916,7 +755,7 @@ class McpServer:
             return self._reply(mid, {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "basis-mcp-phase0", "version": "0.1.0"},
+                "serverInfo": {"name": "basis-ai-kit", "version": "0.1.0"},
             })
         if method in ("notifications/initialized", "notifications/cancelled"):
             return None
@@ -928,8 +767,6 @@ class McpServer:
             params = msg.get("params") or {}
             result, error = self.call_tool(params.get("name", ""), params.get("arguments"))
             if error is not None:
-                # Machine-readable error body (same JSON shape as success),
-                # so clients do not have to parse "Error: ..." text.
                 return self._reply(mid, {
                     "content": [{"type": "text", "text": json.dumps(
                         {"ok": False, "error": error}, ensure_ascii=False)}],

@@ -1,32 +1,5 @@
-"""Basis身体層 Plan IR 検査層（案B試作、2026-12-28）。
-
-Agentの行動計画をS式相当のタプルで表し、実行前にeffect rowを計算して
-場面ポリシーと照合する。実行系には繋がない。検査結果を返すだけ。
-
-計画の形:
-    ("seq", ("move-to", 1.0, 2.0), ("par", ("gesture", "wave"), ("speak", "owner", "...")))
-    ("pose", {...}), ("capture",), ("wait", 1.0)
-
-書き換え（rewrite）:
-    - 連続poseの畳み込み（最後だけ残す）、冪等waitの除去
-    - 独立な隣接演算子のpar持ち上げ：body（gesture/pose）とvoice（speak）は
-      別チャネルで可換なので、seq内の隣接ペアをparに畳む。
-      locomotion（move-to）とvision（capture）はタイミング意味論が
-      未確定のため持ち上げない（保守側）。
-    - 同種の入れ子（seq in seq / par in par）の平坦化、単一子のunwrap
-    rewriteは冪等で、effect rowを変えない。
-
-move-to範囲:
-    ワールド寸法の実測記録はまだ無い（production-worldは石畳＋台と柱の小ワールド、
-    4301試験では相手役が原点から数m圏内）。絶対座標の±10は仮置きで、
-    ワールド端を超える可能性がある。そこで範囲はhome（スポーン等の
-    基準点）からの相対オフセットとして解釈し、実測した位置列から
-    bounds_from_samples() で範囲を決める形にした。段階Bでowner在室時に
-    ピア位置を記録し、その外接矩形＋余白を範囲にするのが本線。
-"""
 from dataclasses import dataclass, field
 
-# 演算子表: op -> (effect, laws)
 OPERATORS = {
     "move-to": ("locomotion", frozenset()),
     "gesture": ("body", frozenset()),
@@ -38,21 +11,15 @@ OPERATORS = {
     "par": ("none", frozenset()),
 }
 
-# 可換なeffectの組（par持ち上げ可能）。body×voiceのみ。
 COMMUTING = frozenset({frozenset({"body", "voice"})})
 
 
 @dataclass
 class Scene:
-    """場面。others_present=owner以外の人がいる、owner_present=ownerがいる。
-
-    move_boundsはhomeからの相対オフセット範囲
-    (dxmin, dxmax, dzmin, dzmax)。既定±10mは仮置き（docstring参照）。
-    """
     others_present: bool = False
     owner_present: bool = True
     speak_allowlist: frozenset = frozenset({"owner"})
-    home: tuple = (0.0, 0.0)  # (x, z) 基準点
+    home: tuple = (0.0, 0.0)
     move_bounds: tuple = (-10.0, 10.0, -10.0, 10.0)
 
 
@@ -64,11 +31,6 @@ class Verdict:
 
 
 def bounds_from_samples(positions, margin=1.0):
-    """実測位置列 [(x, z), ...] からhome相対のmove_boundsを作る。
-
-    homeは位置列の重心ではなく先頭（スポーン想定）を基準にする。
-    戻り値は (home, move_bounds)。位置が空ならValueError。
-    """
     pts = [(float(x), float(z)) for x, z in positions]
     if not pts:
         raise ValueError("positions is empty")
@@ -127,7 +89,6 @@ def _effect_of(node):
 
 
 def _independent(a, b):
-    """aとbがparに持ち上げ可能か。葉同士で、effectが可換な組のときだけ。"""
     if a[0] in ("seq", "par") or b[0] in ("seq", "par"):
         return False
     ea, eb = _effect_of(a), _effect_of(b)
@@ -135,11 +96,6 @@ def _independent(a, b):
 
 
 def _lift_par(children):
-    """seqの子列で、独立な隣接演算子をparに畳む（左から貪欲に）。
-
-    直前がparで、新しい葉がparの全子と独立ならparへ合流する。
-    body×voiceしか可換でないため、parは最大でbody1＋voice1になる。
-    """
     out = []
     for c in children:
         if out and out[-1][0] == "par" and all(
@@ -153,12 +109,10 @@ def _lift_par(children):
 
 
 def rewrite(plan):
-    """pose畳み込み・wait除去・par持ち上げ・平坦化。冪等、effect不変。"""
     if not isinstance(plan, tuple) or not plan \
             or plan[0] not in ("seq", "par"):
         return plan
     children = [rewrite(c) for c in plan[1:]]
-    # 同種の入れ子を平坦化
     flat = []
     for c in children:
         if isinstance(c, tuple) and c and c[0] == plan[0]:

@@ -1,21 +1,4 @@
 #!/usr/bin/env python3
-"""see_describe 試作: see 画像 (JPEG) -> ローカル VLM (llama-server) -> 説明文。
-
-接続形（2026-12-22 試作）:
-  see が撮った JPEG を base64 で OpenAI 互換 /v1/chat/completions へ送り、
-  説明文だけを受け取る。画像は desktop 内で完結し外部へ出ない。
-  本線では MCP サーバが see の画像パスを受けてこの関数を呼ぶ
-  （see_describe ツール）か、身体層と同じ desktop 上の
-  判定ゲートウェイ脇に VLM を常駐させる。
-
-前提: desktop で llama-server (Qwen3-VL-4B Q4_K_M + mmproj Q8_0) が
-  127.0.0.1:18093 で起動していること（常駐化は未決定、試作のみ）。
-  起動例は VLM-README.md 参照。
-
-使い方:
-  python3 see_describe.py <image.jpg> [--url http://127.0.0.1:18093]
-                           [--prompt "..."] [--max-tokens 300]
-"""
 import argparse
 import base64
 import json

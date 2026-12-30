@@ -1,20 +1,4 @@
 #!/usr/bin/env python3
-"""Host-side MCP `see` caller for the gaze-linked vision run (2026-12-22).
-
-The body (AgentMCP) lives in the QEMU guest, driven by guest_driver.py;
-the MCP server + capture service live here on the host. In production
-the MCP server queries its own body process for the gaze snapshot
-(mcp_server._gaze_snapshot). Here the guest driver POSTs each beat's
-fresh `gaze` state to this process (port 18082), and a stand-in body
-object answers command("gaze") with it — so the production see() path
-(body query -> gaze embedded in see-request.json -> SeeView camera
-direction) is exercised exactly, only the body transport differs
-(HTTP from the guest instead of the bot's stdin pipe).
-
-Per beat: wait for the label, call MCP see, copy the frame to
-view-gaze-<label>.jpg beside this script, record latency/metadata to
-gaze-results.json, then ack the guest driver to play the next beat.
-"""
 import json
 import os
 import shutil
@@ -28,7 +12,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CAP = os.path.join(HERE, "capture")
 os.environ["SEE_CAPTURE_DIR"] = CAP
 sys.path.insert(0, os.path.join(HERE, "..", "mcp-server"))
-import mcp_server  # noqa: E402
+import mcp_server
 
 LABELS = ["look-companion", "look-companion2", "face-companion",
           "look-none-east", "face-south-none"]
@@ -66,8 +50,6 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class GuestBody:
-    """Stand-in for BotBody: answers `gaze` with the guest-posted state
-    for the beat currently being shot."""
 
     def __init__(self):
         self.current_label = None
@@ -91,8 +73,6 @@ srv = mcp_server.McpServer.__new__(mcp_server.McpServer)
 srv.body = body
 results = []
 
-# Wait for the capture service (first auto frame), up to 8 minutes:
-# Unity import/compile + connect under llvmpipe is slow.
 deadline = time.time() + 480
 while time.time() < deadline:
     if os.path.isdir(CAP) and any(
@@ -138,8 +118,6 @@ for i, label in enumerate(LABELS):
     with lock:
         state["acked"].add(label)
 
-# Keep the ack endpoint alive briefly: the guest polls every 2s and
-# would otherwise wait out its ack timeout after the final beat.
 time.sleep(15)
 with open(os.path.join(HERE, "gaze-results.json"), "w") as f:
     json.dump(results, f, ensure_ascii=False, indent=2)

@@ -1,8 +1,3 @@
-// Simulation tests for the shipped MotionController (compiled together with
-// the exact body-layer source file; see run-motion-tests.sh).
-// Scenarios mirror the design doc: profile limits, arrival accuracy,
-// rotate-to-heading, corner cutting via pure pursuit, peer governor,
-// commanded stop, retarget blending, gait phase/distance sync, idle stillness.
 using System;
 using System.Collections.Generic;
 using Basis.Network;
@@ -23,7 +18,7 @@ public static class MotionControllerTests
         public double T;
         public float MaxSpeed, MaxAccel, MaxJerkSeen, PrevAccel, PathLen;
         public float[] Peers;
-        public bool BodyTurnsToTravel = true; // emulate GazeController body easing
+        public bool BodyTurnsToTravel = true;
         public void Step(double dt)
         {
             float ox = X, oy = Y, oz = Z;
@@ -38,7 +33,7 @@ public static class MotionControllerTests
             PrevAccel = M.AccelMps2;
             if (BodyTurnsToTravel && M.Active)
             {
-                // Body yaw eases toward travel heading (tau 1.6 s, as in body).
+
                 float alpha = (float)(1.0 - Math.Exp(-dt / 1.6));
                 Yaw += MotionController.WrapAngle(M.HeadingDeg - Yaw) * alpha;
             }
@@ -57,11 +52,10 @@ public static class MotionControllerTests
 
     public static int Main()
     {
-        const double dt = 1.0 / 11.0; // body tick ~11 Hz
+        const double dt = 1.0 / 11.0;
 
-        // 1. Straight 5 m walk: limits, arrival accuracy, gait sync.
         {
-            var s = new Sim(); s.Yaw = 0f; // facing +Z
+            var s = new Sim(); s.Yaw = 0f;
             s.M.SetTarget(0f, 1f, 5f);
             float phaseStart = s.M.GaitPhase01;
             s.Run(30, dt);
@@ -74,8 +68,7 @@ public static class MotionControllerTests
                 "maxAccel=" + s.MaxAccel.ToString("F3"));
             Check("jerk_limit", s.MaxJerkSeen <= 4.0f + 0.5f,
                 "maxJerk=" + s.MaxJerkSeen.ToString("F2"));
-            // Old constant-speed body: 5/1.4 = 3.57 s. Profile must be slower
-            // (ramps) but not absurdly: expect roughly +1.4 s of ramps.
+
             Check("profile_time", s.T > 3.8 && s.T < 6.0, "t=" + s.T.ToString("F2"));
             float cycles = s.PathLen / s.M.StrideLengthM;
             float phaseDelta = (s.M.GaitPhase01 - phaseStart + 1f) % 1f;
@@ -85,23 +78,21 @@ public static class MotionControllerTests
             Check("gait_phase_sync", phaseErr < 0.05f,
                 "path=" + s.PathLen.ToString("F2") + "m cycles=" + cycles.ToString("F2") +
                 " phaseErr=" + phaseErr.ToString("F3"));
-            // Idle stillness after arrival.
+
             float ix = s.X, iz = s.Z;
             for (int i = 0; i < 22; i++) s.Step(dt);
             Check("idle_still", s.X == ix && s.Z == iz && s.M.SpeedMps == 0f &&
                 s.M.GaitAmp01 < 0.01f, "amp=" + s.M.GaitAmp01.ToString("F3"));
         }
 
-        // 2. Short 0.5 m move: triangular profile, never near cruise.
         {
             var s = new Sim(); s.M.SetTarget(0f, 1f, 0.5f); s.Run(10, dt);
             Check("short_move", s.M.Arrived && s.MaxSpeed < 0.9f,
                 "maxSpeed=" + s.MaxSpeed.ToString("F2") + " t=" + s.T.ToString("F2"));
         }
 
-        // 3. Goal behind: rotate-to-heading keeps speed ~0 until facing travel.
         {
-            var s = new Sim(); s.Yaw = 180f; // facing -Z, goal at +Z
+            var s = new Sim(); s.Yaw = 180f;
             s.M.SetTarget(0f, 1f, 3f);
             float earlyMax = 0f;
             for (int i = 0; i < 11; i++) { s.Step(dt); earlyMax = Math.Max(earlyMax, s.M.SpeedMps); }
@@ -110,8 +101,6 @@ public static class MotionControllerTests
                 "earlyMaxSpeed=" + earlyMax.ToString("F2") + " t=" + s.T.ToString("F2"));
         }
 
-        // 4. Waypoint corner: pure pursuit rounds the corner (path shorter
-        // than the polyline, no full stop at the corner).
         {
             var s = new Sim();
             s.M.SetPath(new List<float[]> {
@@ -131,11 +120,9 @@ public static class MotionControllerTests
                 "minCornerSpeed=" + minCornerSpeed.ToString("F2"));
         }
 
-        // 5. Peer governor: peer standing on the path slows/stops the body
-        // before personal-space floor; removing the peer resumes arrival.
         {
             var s = new Sim();
-            s.Peers = new[] { 0f, 2.0f }; // peer at (0,2) XZ, goal beyond
+            s.Peers = new[] { 0f, 2.0f };
             s.M.SetTarget(0f, 1f, 4f);
             s.Run(8, dt);
             float peerDist = Sim.Dist(s.X, 0, s.Z, 0, 0, 2f);
@@ -146,7 +133,6 @@ public static class MotionControllerTests
             Check("peer_governor_resumes", s.M.Arrived, "t=" + s.T.ToString("F2"));
         }
 
-        // 6. Peer beside the path does not block.
         {
             var s = new Sim();
             s.Peers = new[] { 0.8f, 2.0f };
@@ -155,21 +141,18 @@ public static class MotionControllerTests
             Check("peer_beside_ok", s.M.Arrived, "t=" + s.T.ToString("F2"));
         }
 
-        // 6b. Inside the stop radius, moving AWAY is always allowed
-        // (governor must not trap the body; 4301 rehearsal finding).
         {
             var s = new Sim();
-            s.Z = 1.7f; // 0.3m from peer at (0,2): inside stop radius
+            s.Z = 1.7f;
             s.Peers = new[] { 0f, 2.0f };
-            s.M.SetTarget(0f, 1f, -3f); // walk away, south
+            s.M.SetTarget(0f, 1f, -3f);
             s.Run(20, dt);
             Check("peer_escape_allowed", s.M.Arrived, "t=" + s.T.ToString("F2"));
         }
 
-        // 7. Commanded stop: decelerates within profile, ends idle, not arrived.
         {
             var s = new Sim(); s.M.SetTarget(0f, 1f, 10f);
-            for (int i = 0; i < 33; i++) s.Step(dt); // ~3 s, at cruise
+            for (int i = 0; i < 33; i++) s.Step(dt);
             float speedAtStop = s.M.SpeedMps;
             float zAtStop = s.Z;
             s.M.Stop();
@@ -182,12 +165,11 @@ public static class MotionControllerTests
                 "brakeDist=" + brakeDist.ToString("F2"));
         }
 
-        // 8. Retarget mid-walk: no velocity discontinuity (blending).
         {
             var s = new Sim(); s.M.SetTarget(0f, 1f, 10f);
             for (int i = 0; i < 33; i++) s.Step(dt);
             float before = s.M.SpeedMps;
-            s.M.SetTarget(5f, 1f, s.Z); // turn east
+            s.M.SetTarget(5f, 1f, s.Z);
             s.Step(dt);
             float after = s.M.SpeedMps;
             s.Run(30, dt);
@@ -195,8 +177,6 @@ public static class MotionControllerTests
                 "before=" + before.ToString("F2") + " after=" + after.ToString("F2"));
         }
 
-        // 9. Determinism / tick-rate robustness: 5 Hz and 30 Hz both arrive
-        // with bounded overshoot past the goal.
         foreach (double rate in new[] { 5.0, 30.0 })
         {
             var s = new Sim(); s.M.SetTarget(0f, 1f, 3f);

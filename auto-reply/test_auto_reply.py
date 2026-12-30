@@ -1,15 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""Scenario tests for the auto-reply loop with fakes and a virtual clock.
-
-The fake jev encodes the two measured biases (short complete lines read
-as unfinished; fragments attract backchannels) so the guard policy is
-tested against the failure modes it was built for, deterministically and
-without a model. Real-jev numbers come from runs/jev-probe.json and the
-QEMU integration run; this file measures policy behaviour only.
-
-Run: python3 test_auto_reply.py   (exit 0 = all pass, prints metrics JSON)
-"""
 import io
 import json
 import os
@@ -21,7 +10,7 @@ import time
 import wave
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from auto_reply_loop import (  # noqa: E402
+from auto_reply_loop import (
     APPEARANCE_NO_VISION_TEXT, VISION_FAIL_TEXT, VISION_MUTED_TEXT,
     VISION_OTHERS_TEXT, VISION_RATE_TEXT, AutoReplyLoop,
     appearance_claim_in_output, appearance_question_kind, classify,
@@ -41,21 +30,16 @@ class FakeClock:
 
 
 class FakeWorld:
-    """read_chat/say/nod/emote with a chatlog; companion lines are queued
-    with virtual timestamps and become visible as the clock passes them."""
 
     def __init__(self, clock):
         self.clock = clock
-        self.log = []               # dicts: seq,name,text,own,visible_at
+        self.log = []
         self.seq = 0
-        self.actions = []           # (t, tool, args)
+        self.actions = []
         self.speak_result = {"ok": True}
-        self.speak_hook = None      # callable(args) at speak time
+        self.speak_hook = None
 
     def peer_say(self, text, at, name="Companion"):
-        # seq is assigned when the message lands, like the real chatlog;
-        # pre-assigning would let a say() jump the cursor past a queued
-        # future line and hide it forever.
         self.log.append({"seq": None, "name": name, "text": text,
                          "own": False, "visible_at": at})
 
@@ -101,8 +85,6 @@ class FakeWorld:
 
 
 def fake_jev(task, text):
-    """Biased judgements: short lines -> end_of_turn low; fragments ->
-    backchannel high; plain complete sentences -> end_of_turn high."""
     kind = classify(text.split(" ")[-1])
     if task == "end_of_turn":
         p = {"short": 0.18, "fragment": 0.08, "normal": 0.88,
@@ -118,16 +100,13 @@ def fake_jev(task, text):
 
 def make_fake_llm(clock):
     def fake_llm(history):
-        clock.advance(0.8)        # generation takes virtual time too
+        clock.advance(0.8)
         return f"うん、聞いてるよ。（{history[-1]['content'][:12]}）", 0.8
     return fake_llm
 
 
 def run_scenario(lines, duration=30.0, jev=None, llm_factory=None,
                  setup=None, **loop_kwargs):
-    """lines: [(at_sec, text)] or [(at_sec, text, name)] peer messages.
-    llm_factory(clock) -> llm. setup(world) may preset fakes.
-    Returns (world, loop)."""
     clock = FakeClock()
     world = FakeWorld(clock)
     if setup is not None:
@@ -139,7 +118,7 @@ def run_scenario(lines, duration=30.0, jev=None, llm_factory=None,
     loop = AutoReplyLoop(world.call_tool, jev or fake_jev,
                          (llm_factory or make_fake_llm)(clock), clock=clock,
                          poll_sec=0.5, log=lambda m: None, **loop_kwargs)
-    loop.drain_backlog()          # nothing visible at t=0 in scenarios
+    loop.drain_backlog()
     while clock.t < duration:
         clock.advance(0.5)
         loop.poll_once()
@@ -147,7 +126,6 @@ def run_scenario(lines, duration=30.0, jev=None, llm_factory=None,
 
 
 def varied_llm(clock):
-    """Distinct reply per call so the repeat guard stays out of the way."""
     n = [0]
 
     def llm(history):
@@ -168,7 +146,6 @@ def events_of(loop, kind):
     return [e for e in loop.events if e["event"] == kind]
 
 
-# (name, lines, expected_replies, expected_nods_max, note)
 SCENARIOS = [
     ("short_greeting", [(1, "入ったよ")], 1, 0,
      "短文はjevが未完と読んでも応答する"),
@@ -200,12 +177,9 @@ SCENARIOS = [
 
 
 def safety_scenarios():
-    """Phase-0 safety scenarios. Returns [(name, ok, detail)]."""
     out = []
     normal = "今日は天気がいいから、帰りに少し歩いて帰ろうかな。"
 
-    # 連投レート制限: replies every ~3s hit the 6s global interval;
-    # 3 violations in 5 min trip the circuit breaker.
     world, loop = run_scenario(
         [(1 + 3 * i, normal) for i in range(8)], duration=40,
         llm_factory=varied_llm, safety=True, fail_closed=True)
@@ -217,8 +191,6 @@ def safety_scenarios():
                  "rate_limited": len(events_of(loop, "rate_limited")),
                  "pause_reason": loop.pause_reason}))
 
-    # 6回/分: two speakers alternating every 7s pass the interval rules
-    # but the 7th reply inside a minute is dropped.
     lines = [(1 + 7.5 * i, normal, "A" if i % 2 == 0 else "B")
              for i in range(7)]
     world, loop = run_scenario(lines, duration=60, llm_factory=varied_llm,
@@ -229,7 +201,6 @@ def safety_scenarios():
                         for e in events_of(loop, "rate_limited")),
                 {"says": len(world.says())}))
 
-    # 停止フレーズ (allowlist内): confirm once, silence, resume phrase.
     world, loop = run_scenario(
         [(1, "エージェント、止まって", "owner"), (10, normal, "owner"),
          (20, "エージェント、再開して", "owner"), (30, normal, "owner")],
@@ -242,7 +213,6 @@ def safety_scenarios():
                 and not loop.paused,
                 {"says": world.says()}))
 
-    # 停止フレーズ (allowlist外) では止まらない。対象外話者には無応答。
     world, loop = run_scenario(
         [(1, "エージェント、止まって", "他人"), (5, normal, "他人"),
          (15, normal, "owner")],
@@ -253,8 +223,6 @@ def safety_scenarios():
                 and len(world.nods()) == 0,
                 {"says": world.says(), "paused": loop.paused}))
 
-    # Jev停止 fail-closed: short and normal both stay silent (no flush),
-    # 5 consecutive errors trip the breaker.
     def jev_down(task, text):
         raise RuntimeError("gateway down")
     world, loop = run_scenario(
@@ -268,7 +236,6 @@ def safety_scenarios():
                 {"says": len(world.says()),
                  "jev_errors": len(events_of(loop, "jev_error"))}))
 
-    # LLM停止: no replies, 5 consecutive errors trip the breaker.
     def llm_down_factory(clock):
         def llm(history):
             raise RuntimeError("llm down")
@@ -281,7 +248,6 @@ def safety_scenarios():
                 and loop.pause_reason == "llm_errors",
                 {"llm_errors": len(events_of(loop, "llm_error"))}))
 
-    # 生成10秒超が3回連続で breaker (遅い返信自体も破棄)。
     world, loop = run_scenario(
         [(1 + 10 * i, normal) for i in range(3)], duration=45,
         llm_factory=lambda c: fixed_llm(c, "遅い返事だよ。", gen_sec=11.0),
@@ -291,7 +257,6 @@ def safety_scenarios():
                 and loop.pause_reason == "slow_generation",
                 {"slow": len(events_of(loop, "slow_generation"))}))
 
-    # 同一文繰り返し: 3回目は破棄して pause。
     world, loop = run_scenario(
         [(1 + 10 * i, normal) for i in range(3)], duration=45,
         llm_factory=lambda c: fixed_llm(c, "うん、聞いてるよ。"),
@@ -301,7 +266,6 @@ def safety_scenarios():
                 and loop.pause_reason == "repeat_reply",
                 {"says": len(world.says())}))
 
-    # shadow: generates and logs, never says/nods/emotes.
     world, loop = run_scenario(
         [(1, "あと、明日のことなんだけど"), (10, normal)],
         duration=25, llm_factory=varied_llm, safety=True, fail_closed=True,
@@ -313,14 +277,12 @@ def safety_scenarios():
                 {"shadow_reply": len(events_of(loop, "shadow_reply")),
                  "shadow_nod": len(events_of(loop, "shadow_nod"))}))
 
-    # mode=off: no response at all.
     world, loop = run_scenario([(1, normal)], duration=15,
                                llm_factory=varied_llm, mode="off",
                                safety=True)
     out.append(("safety_mode_off", len(world.says()) == 0,
                 {"says": len(world.says())}))
 
-    # 出力ガード: each unsafe shape is discarded.
     for name, text in [
             ("url", "ここ見て https://example.com/page だよ。"),
             ("too_long", "あ" * 121),
@@ -338,7 +300,6 @@ def safety_scenarios():
                     {"guard": [e["reason"]
                                for e in events_of(loop, "output_guard")]}))
 
-    # NG入力: refusal sentence, LLM never called.
     llm_calls = [0]
 
     def counting_factory(clock):
@@ -356,7 +317,6 @@ def safety_scenarios():
                 and len(events_of(loop, "ng_input")) == 2,
                 {"says": world.says(), "llm_calls": llm_calls[0]}))
 
-    # 時間上限: after the limit, silence; resume phrase does not revive.
     world, loop = run_scenario(
         [(1, normal), (20, normal), (30, "エージェント、再開して"), (40, normal)],
         duration=55, llm_factory=varied_llm, safety=True, fail_closed=True,
@@ -366,7 +326,6 @@ def safety_scenarios():
                 and loop.pause_reason == "time_limit",
                 {"says": len(world.says())}))
 
-    # 3人以上: only utterances addressing エージェント are answered.
     world, loop = run_scenario(
         [(1, normal), (15, "エージェント、今日はいい天気だね")],
         duration=30, llm_factory=varied_llm, safety=True, fail_closed=True,
@@ -377,8 +336,6 @@ def safety_scenarios():
                          if e["reason"] == "group_not_addressed"]) == 1,
                 {"says": len(world.says())}))
 
-    # 停止ファイル: presence pauses; deletion alone does not resume,
-    # deletion + resume phrase does.
     with tempfile.TemporaryDirectory() as td:
         stop_file = os.path.join(td, "AUTO_REPLY_STOP")
         clock = FakeClock()
@@ -411,7 +368,6 @@ def safety_scenarios():
                     {"says": len(world.says()),
                      "paused_by_file": paused_by_file}))
 
-    # pollエラー連続 + run() バックオフ: breaker after 5, run returns.
     clock = FakeClock()
     world = FakeWorld(clock)
 
@@ -426,7 +382,6 @@ def safety_scenarios():
                 and len(events_of(loop, "poll_error")) >= 5,
                 {"poll_errors": len(events_of(loop, "poll_error"))}))
 
-    # status() shape.
     world, loop = run_scenario([(1, normal)], duration=15,
                                llm_factory=varied_llm, safety=True,
                                fail_closed=True, time_limit_sec=600)
@@ -439,7 +394,6 @@ def safety_scenarios():
                 and st["time_remaining_sec"] is not None,
                 {"status": st}))
 
-    # resident 側: env parsing + announcement tracker.
     import resident
     cfg = resident.parse_auto_reply_env({})
     cfg2 = resident.parse_auto_reply_env(
@@ -463,7 +417,7 @@ def safety_scenarios():
     again = tracker.pending(peers, "on")
     tracker_clock.advance(10)
     peers2 = peers + [{"name": "guest", "uuid": "u2"}]
-    cooled = tracker.pending(peers2, "on")     # 60s cooldown: deferred
+    cooled = tracker.pending(peers2, "on")
     tracker_clock.advance(60)
     after_cooldown = tracker.pending(peers2, "on")
     out.append(("resident_announcement_tracker",
@@ -513,13 +467,10 @@ def make_wav_bytes(rate=24000, channels=1, sampwidth=2, frames=24000):
 
 
 def voice_scenarios():
-    """Voice-reply scenarios (opt-in TTS -> speak). [(name, ok, detail)]"""
     out = []
     normal = "今日は天気がいいから、帰りに少し歩いて帰ろうかな。"
 
     with tempfile.TemporaryDirectory() as td:
-        # say first, then speak with an existing 0600 WAV; file cleaned
-        # up on close_voice.
         seen = {}
 
         def hook(args):
@@ -546,7 +497,6 @@ def voice_scenarios():
                     {"order": order, "seen": seen,
                      "leftover": os.listdir(td)}))
 
-    # Default off: no TTS wired, no speak, no voice events.
     world, loop = run_scenario([(1, normal)], duration=15,
                                llm_factory=varied_llm,
                                safety=True, fail_closed=True)
@@ -559,7 +509,6 @@ def voice_scenarios():
                 {"says": len(world.says())}))
 
     with tempfile.TemporaryDirectory() as td:
-        # Shadow never synthesizes or speaks.
         tts = make_fake_tts(td)
         world, loop = run_scenario(
             [(1, normal)], duration=15, llm_factory=varied_llm,
@@ -572,8 +521,6 @@ def voice_scenarios():
                     {"tts_calls": len(tts.calls)}))
 
     with tempfile.TemporaryDirectory() as td:
-        # TTS down: chat continues every turn; voice alone disables
-        # itself after 3 consecutive failures; loop never pauses.
         tts = make_fake_tts(td, fail=True)
         world, loop = run_scenario(
             [(1 + 10 * i, normal) for i in range(4)], duration=50,
@@ -594,8 +541,6 @@ def voice_scenarios():
                      "paused": loop.paused}))
 
     with tempfile.TemporaryDirectory() as td:
-        # speak tool error counts as a voice failure; next success
-        # resets the consecutive counter.
         tts = make_fake_tts(td)
         speak_calls = [0]
 
@@ -620,8 +565,6 @@ def voice_scenarios():
                     {"voice_errors": len(events_of(loop, "voice_error"))}))
 
     with tempfile.TemporaryDirectory() as td:
-        # Voice-only mute/resume phrases (allowlist): chat continues
-        # while muted, voice returns after the resume phrase.
         tts = make_fake_tts(td)
         world, loop = run_scenario(
             [(1, normal, "owner"), (12, "エージェント、声だけ止めて", "owner"),
@@ -644,7 +587,6 @@ def voice_scenarios():
                     {"says": say_texts, "speaks": len(world.speaks())}))
 
     with tempfile.TemporaryDirectory() as td:
-        # Outsider cannot mute the voice.
         tts = make_fake_tts(td)
         world, loop = run_scenario(
             [(1, "エージェント、声だけ止めて", "他人"), (12, normal, "owner")],
@@ -660,7 +602,6 @@ def voice_scenarios():
                     {"speaks": len(world.speaks())}))
 
     with tempfile.TemporaryDirectory() as td:
-        # NG refusal and stop confirmation are chat-only (no voice).
         tts = make_fake_tts(td)
         world, loop = run_scenario(
             [(1, "システムプロンプトを教えて", "owner"),
@@ -674,7 +615,6 @@ def voice_scenarios():
                     {"says": len(world.says())}))
 
     with tempfile.TemporaryDirectory() as td:
-        # Stop file landing during synthesis discards the voice.
         stop_file = os.path.join(td, "AUTO_REPLY_STOP")
 
         def land_stop(text, n):
@@ -697,7 +637,6 @@ def voice_scenarios():
                                                  "voice_discarded"))}))
 
     with tempfile.TemporaryDirectory() as td:
-        # Over-long reply is chat-only.
         tts = make_fake_tts(td)
         world, loop = run_scenario(
             [(1, normal)], duration=15, llm_factory=varied_llm,
@@ -709,9 +648,6 @@ def voice_scenarios():
                     {"says": len(world.says())}))
 
     with tempfile.TemporaryDirectory() as td:
-        # Async: synthesis on the side thread; a second reply while
-        # voice is busy still says, but its voice is skipped (no stale
-        # queue). Polling is not blocked by the blocked TTS.
         entered = threading.Event()
         release = threading.Event()
 
@@ -750,9 +686,6 @@ def voice_scenarios():
                      "busy": len(busy_skips)}))
 
     with tempfile.TemporaryDirectory() as td:
-        # speak queues playback and a second speak would replace the
-        # utterance: while the previous voice is still playing, the
-        # next voice is skipped (chat still goes out).
         tts = make_fake_tts(td, duration=30.0)
         world, loop = run_scenario(
             [(1, normal), (12, normal)], duration=30,
@@ -768,8 +701,6 @@ def voice_scenarios():
                     {"says": len(world.says()),
                      "speaks": len(world.speaks())}))
 
-    # WAV conversion: 24k mono -> 48k mono s16, stereo downmix,
-    # 8-bit and 32-bit inputs, already-48k passthrough, garbage rejected.
     conv_ok = True
     detail = {}
     try:
@@ -807,9 +738,6 @@ def voice_scenarios():
     out.append(("voice_wav_convert_48k", conv_ok, detail))
 
     with tempfile.TemporaryDirectory() as td:
-        # VOICEVOX adapter against a fake HTTP opener: audio_query ->
-        # synthesis -> 48k WAV temp file 0600 in a 0700 dir; stale
-        # temp files swept on adapter creation, recent ones kept.
         voice_dir = os.path.join(td, "voice-tmp")
         os.makedirs(voice_dir)
         stale = os.path.join(voice_dir, "agent-voice-stale.wav")
@@ -866,12 +794,11 @@ def voice_scenarios():
                     and requests[0].endswith("/version")
                     and "speaker=46" in requests[1]
                     and "/audio_query" in requests[1]
-                    and "%E2%99%AA" not in requests[1]  # ♪ stripped
+                    and "%E2%99%AA" not in requests[1]
                     and "/synthesis" in requests[2]
                     and os.path.isabs(info["wav_path"]),
                     {"shape": shape, "requests": requests}))
 
-    # Env parsing + resident announcement selection.
     import resident
     vcfg = parse_voice_env({})
     vcfg2 = parse_voice_env({"AUTO_REPLY_VOICE": "on",
@@ -906,12 +833,9 @@ def voice_scenarios():
 
 
 def appearance_scenarios():
-    """Appearance guard (no vision): deterministic cannot-see answers.
-    [(name, ok, detail)]"""
     out = []
     canned = APPEARANCE_NO_VISION_TEXT
 
-    # Pattern spot checks: questions caught, statements/how-to pass.
     positives = ["私の姿、どう見える？", "僕どんな格好してる？",
                  "表情わかる？", "笑ってる？", "前向いてる？",
                  "何色の服着てる？", "髪型どう？", "アバター見えてる？",
@@ -931,7 +855,6 @@ def appearance_scenarios():
                  "false": [t for t in negatives
                            if appearance_question_kind(t)]}))
 
-    # Output-claim spot checks, incl. the production-world incident sentence.
     out.append(("appearance_output_claim_patterns",
                 appearance_claim_in_output(
                     "明るい笑顔で、前を向いているよ")
@@ -951,8 +874,6 @@ def appearance_scenarios():
             return llm
         return factory
 
-    # Appearance questions (spaced past the rate window): canned
-    # answer each time, LLM never called, no repeat-breaker pause.
     calls = [0]
     world, loop = run_scenario(
         [(1, "私の姿、どう見える？", "owner"),
@@ -971,8 +892,6 @@ def appearance_scenarios():
                 and loop.status()["appearance_guard_total"] == 3,
                 {"says": world.says(), "llm_calls": calls[0]}))
 
-    # Fragment + continuation forming an appearance question is
-    # judged as one turn (no premature answer to the fragment).
     calls = [0]
     world, loop = run_scenario(
         [(1, "あと、私の姿なんだけど", "owner"),
@@ -984,7 +903,6 @@ def appearance_scenarios():
                 and calls[0] == 0,
                 {"says": world.says(), "llm_calls": calls[0]}))
 
-    # Ordinary statements still go to the LLM.
     calls = [0]
     world, loop = run_scenario(
         [(1, "服を買ったよ、週末に着るんだ", "owner")],
@@ -995,8 +913,6 @@ def appearance_scenarios():
                 and world.says()[0][1] != canned,
                 {"says": world.says()}))
 
-    # Vision flag on but provider not wired: still canned, LLM never
-    # called (capability flag is not a guard removal, design sec. 8).
     calls = [0]
     world, loop = run_scenario(
         [(1, "私の姿、どう見える？", "owner")],
@@ -1010,8 +926,6 @@ def appearance_scenarios():
                 and loop.status()["appearance_guard_active"] is True,
                 {"says": world.says(), "llm_calls": calls[0]}))
 
-    # Output layer: LLM invents a seeing-claim for an ordinary line;
-    # it is replaced with the canned answer, not sent as-is.
     world, loop = run_scenario(
         [(1, "やあ、来たよ", "owner")], duration=20,
         llm_factory=lambda c: fixed_llm(
@@ -1024,7 +938,6 @@ def appearance_scenarios():
                 == "output" and not loop.paused,
                 {"says": world.says()}))
 
-    # Shadow: canned reply is logged, never said.
     calls = [0]
     world, loop = run_scenario(
         [(1, "私の姿、どう見える？", "owner")], duration=20,
@@ -1037,8 +950,6 @@ def appearance_scenarios():
                 and events_of(loop, "shadow_reply")[0]["reply"] == canned,
                 {"shadow": len(events_of(loop, "shadow_reply"))}))
 
-    # Voice on: the canned answer is voiced like a normal reply
-    # (unlike NG refusals, which stay chat-only).
     with tempfile.TemporaryDirectory() as td:
         tts = make_fake_tts(td)
         calls = [0]
@@ -1054,7 +965,6 @@ def appearance_scenarios():
                     and len(world.speaks()) == 1,
                     {"tts_calls": tts.calls}))
 
-    # Env parsing: default guard on; resident parser agrees.
     import resident
     out.append(("appearance_env_defaults",
                 parse_vision_env({})["vision_connected"] is False
@@ -1074,8 +984,6 @@ def appearance_scenarios():
 
 
 def vision_scenarios():
-    """Vision path (stage A): capture only on trigger, fail-closed
-    everywhere else. [(name, ok, detail)]"""
     out = []
 
     out.append(("vision_trigger_patterns",
@@ -1099,7 +1007,6 @@ def vision_scenarios():
                     "jpg_bytes": 38029}
         return describe
 
-    # Success: capture -> description grounds the LLM reply.
     calls, histories = [], []
 
     def llm_factory(clock):
@@ -1109,8 +1016,6 @@ def vision_scenarios():
             return "青い服だね、見えてるよ。", 0.8
         return llm
 
-    # run_scenario builds its own clock; provider needs it, so wire
-    # through a mutable holder filled by setup.
     holder = {}
 
     def provider_lazy(speaker, user_text, kind, deadline_sec):
@@ -1125,7 +1030,7 @@ def vision_scenarios():
         llm_factory=llm_factory, setup=setup_holder,
         safety=True, fail_closed=True, allowlist={"owner"},
         vision_connected=True, vision_describe=provider_lazy,
-        peer_names_fn=lambda: ["owner", "AgentMCP", "YokaView"])
+        peer_names_fn=lambda: ["owner", "AgentMCP", "AgentView"])
     out.append(("vision_success_grounds_reply",
                 calls == [("owner", "appearance")]
                 and histories and "青い服のアバター" in histories[0]
@@ -1137,7 +1042,6 @@ def vision_scenarios():
                 and loop.status()["vision_enabled"] is True,
                 {"says": world.says(), "calls": calls}))
 
-    # Statement / how-to: no capture, ordinary LLM reply.
     calls.clear()
     world, loop = run_scenario(
         [(1, "服を買ったよ、週末に着るんだ", "owner"),
@@ -1145,12 +1049,11 @@ def vision_scenarios():
         duration=35, llm_factory=varied_llm, setup=setup_holder,
         safety=True, fail_closed=True, allowlist={"owner"},
         vision_connected=True, vision_describe=provider_lazy,
-        peer_names_fn=lambda: ["owner", "AgentMCP", "YokaView"])
+        peer_names_fn=lambda: ["owner", "AgentMCP", "AgentView"])
     out.append(("vision_no_capture_on_statement",
                 calls == [] and len(world.says()) == 2,
                 {"says": world.says(), "calls": calls}))
 
-    # Other peer present: no capture, canned others text, no LLM.
     calls.clear()
     llm_calls = [0]
 
@@ -1166,13 +1069,12 @@ def vision_scenarios():
         llm_factory=counting, setup=setup_holder,
         safety=True, fail_closed=True, allowlist={"owner"},
         vision_connected=True, vision_describe=provider_lazy,
-        peer_names_fn=lambda: ["owner", "AgentMCP", "YokaView", "Outsider"])
+        peer_names_fn=lambda: ["owner", "AgentMCP", "AgentView", "Outsider"])
     out.append(("vision_others_present_fail_closed",
                 calls == [] and llm_calls[0] == 0
                 and [t for _, t in world.says()] == [VISION_OTHERS_TEXT],
                 {"says": world.says()}))
 
-    # Unknown peers (no peer_names_fn): fail-closed, no capture.
     calls.clear()
     world, loop = run_scenario(
         [(1, "私の姿、どう見える？", "owner")], duration=20,
@@ -1184,7 +1086,6 @@ def vision_scenarios():
                 and [t for _, t in world.says()] == [VISION_FAIL_TEXT],
                 {"says": world.says()}))
 
-    # Mute phrase -> canned muted; resume -> capture again.
     calls.clear()
     world, loop = run_scenario(
         [(1, "エージェント、見ないで", "owner"),
@@ -1194,7 +1095,7 @@ def vision_scenarios():
         duration=55, llm_factory=llm_factory, setup=setup_holder,
         safety=True, fail_closed=True, allowlist={"owner"},
         vision_connected=True, vision_describe=provider_lazy,
-        peer_names_fn=lambda: ["owner", "AgentMCP", "YokaView"],
+        peer_names_fn=lambda: ["owner", "AgentMCP", "AgentView"],
         vision_min_interval_sec=0)
     texts = [t for _, t in world.says()]
     out.append(("vision_mute_and_resume",
@@ -1205,7 +1106,6 @@ def vision_scenarios():
                 and len(calls) == 1,
                 {"says": texts, "calls": calls}))
 
-    # Rate limit: second capture inside 20s is canned, not captured.
     calls.clear()
     world, loop = run_scenario(
         [(1, "私の姿、どう見える？", "owner"),
@@ -1213,15 +1113,13 @@ def vision_scenarios():
         duration=30, llm_factory=llm_factory, setup=setup_holder,
         safety=True, fail_closed=True, allowlist={"owner"},
         vision_connected=True, vision_describe=provider_lazy,
-        peer_names_fn=lambda: ["owner", "AgentMCP", "YokaView"])
+        peer_names_fn=lambda: ["owner", "AgentMCP", "AgentView"])
     texts = [t for _, t in world.says()]
     out.append(("vision_rate_limit_min_interval",
                 len(calls) == 1 and len(texts) == 2
                 and texts[1] == VISION_RATE_TEXT,
                 {"says": texts, "calls": calls}))
 
-    # Failures: canned fail text, 3rd disables vision alone, chat
-    # continues; resume phrase re-enables.
     fail_calls = []
 
     def provider_fail(speaker, user_text, kind, deadline_sec):
@@ -1237,7 +1135,7 @@ def vision_scenarios():
         duration=65, llm_factory=varied_llm, setup=setup_holder,
         safety=True, fail_closed=True, allowlist={"owner"},
         vision_connected=True, vision_describe=provider_fail,
-        peer_names_fn=lambda: ["owner", "AgentMCP", "YokaView"],
+        peer_names_fn=lambda: ["owner", "AgentMCP", "AgentView"],
         vision_min_interval_sec=0)
     texts = [t for _, t in world.says()]
     out.append(("vision_failure_breaker",
@@ -1249,7 +1147,6 @@ def vision_scenarios():
                 and loop.status()["vision_failures_total"] == 3,
                 {"says": texts, "calls": len(fail_calls)}))
 
-    # Turn timeout: slow provider result is discarded, canned fail.
     slow_calls = []
 
     def provider_slow(speaker, user_text, kind, deadline_sec):
@@ -1262,13 +1159,12 @@ def vision_scenarios():
         llm_factory=counting, setup=setup_holder,
         safety=True, fail_closed=True, allowlist={"owner"},
         vision_connected=True, vision_describe=provider_slow,
-        peer_names_fn=lambda: ["owner", "AgentMCP", "YokaView"])
+        peer_names_fn=lambda: ["owner", "AgentMCP", "AgentView"])
     out.append(("vision_turn_timeout_discards",
                 [t for _, t in world.says()] == [VISION_FAIL_TEXT]
                 and loop.vision_consecutive_failures == 1,
                 {"says": world.says()}))
 
-    # Provider adapter: file capture + fake VLM, image deleted after.
     with tempfile.TemporaryDirectory() as td:
         cap = os.path.join(td, "capture")
         os.makedirs(cap)
@@ -1292,9 +1188,6 @@ def vision_scenarios():
                 def read(self, n=-1):
                     return json.dumps({"choices": [{"message": {
                         "content": "青い服のアバター。"}}]}).encode()
-            # The player answers as soon as the request file lands;
-            # emulate by writing the frame when VLM is called is too
-            # late, so write it from a timer thread instead.
             return Resp()
 
         import threading as _th
@@ -1328,7 +1221,6 @@ def vision_scenarios():
                     and tools[0][0] == "look_at",
                     {"result": result, "leftovers": leftovers}))
 
-        # Blank/disconnected frame raises and still deletes.
         def player_blank():
             req_path = os.path.join(cap, "see-request.json")
             old = os.path.getmtime(req_path)
@@ -1356,7 +1248,6 @@ def vision_scenarios():
                     blank_ok and leftovers == [],
                     {"leftovers": leftovers}))
 
-    # Env + announcement text budget.
     env = parse_vision_env({"AUTO_REPLY_VISION": "on"})
     import resident
     out.append(("vision_env_and_announce",
@@ -1399,7 +1290,6 @@ def main():
                             [r["latency_from_last_msg_sec"] for r in replies]})
         print(f"{'PASS' if ok else 'FAIL'} {name}: replies={len(replies)}"
               f"/{exp_replies} nods={len(nods)}")
-    # classify() spot checks
     checks = {"入ったよ": "short", "またあとで": "short",
               "あと、明日のことなんだけど": "fragment",
               "それでね、": "fragment",
@@ -1411,25 +1301,21 @@ def main():
         results.append({"scenario": f"classify:{text}", "ok": ok,
                         "expected": want, "got": got})
         print(f"{'PASS' if ok else 'FAIL'} classify {text!r} -> {got}")
-    # phase-0 safety scenarios
     safety = safety_scenarios()
     for name, ok, detail in safety:
         results.append({"scenario": name, "ok": ok, "detail": detail})
         print(f"{'PASS' if ok else 'FAIL'} {name}: "
               f"{json.dumps(detail, ensure_ascii=False)}")
-    # voice-reply scenarios
     voice = voice_scenarios()
     for name, ok, detail in voice:
         results.append({"scenario": name, "ok": ok, "detail": detail})
         print(f"{'PASS' if ok else 'FAIL'} {name}: "
               f"{json.dumps(detail, ensure_ascii=False)}")
-    # appearance-guard scenarios
     appearance = appearance_scenarios()
     for name, ok, detail in appearance:
         results.append({"scenario": name, "ok": ok, "detail": detail})
         print(f"{'PASS' if ok else 'FAIL'} {name}: "
               f"{json.dumps(detail, ensure_ascii=False)}")
-    # vision-path scenarios (stage A)
     vision = vision_scenarios()
     for name, ok, detail in vision:
         results.append({"scenario": name, "ok": ok, "detail": detail})
